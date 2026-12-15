@@ -11,12 +11,15 @@ $testFiles = @(
     "test_persistence.ps1",
     "test_watch_folders_and_ext.ps1",
     "test_upload_verification.ps1",
+    "test_delete_from_host.ps1",
     "test_single_instance.ps1",
     "test_permissions.ps1",
     "test_lru_cache.ps1",
     "test_upload_progress.ps1",
     "test_onedrive_and_reparse.ps1",
-    "test_update_and_sweep.ps1"
+    "test_update_and_sweep.ps1",
+    "test_parallel_scan.ps1",
+    "test_parallel_upload.ps1"
 )
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path

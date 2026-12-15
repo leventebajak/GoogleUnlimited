@@ -26,9 +26,22 @@ NC='\033[0m'
 LAST_UPLOAD_SPEED=0
 CURRENT_UPLOAD_PID=""
 CURRENT_UPLOAD_TMP=""
+DELETE_FROM_HOST=0
+
+if [ -r "$SCRIPT_DIR/gotohp.config" ] && awk '
+    /^[[:space:]]*delete_from_host[[:space:]]*:/ {
+        value = $0
+        sub(/^[^:]*:[[:space:]]*/, "", value)
+        sub(/[[:space:]]*#.*/, "", value)
+        enabled = (tolower(value) == "true")
+    }
+    END { exit !enabled }
+' "$SCRIPT_DIR/gotohp.config"; then
+    DELETE_FROM_HOST=1
+fi
 
 # Supported media extensions regex
-MEDIA_EXT_REGEX='^(jpg|jpeg|png|heic|heif|webp|gif|bmp|tiff|tif|svg|ico|jfif|avif|dng|raw|cr2|cr3|nef|arw|orf|rw2|pef|srw|raf|mp4|mov|mkv|avi|m4v|3gp|3g2|wmv|webm|mpg|mpeg|mts|m2ts|ts|flv|vob)$'
+MEDIA_EXT_REGEX='^(jpg|jpeg|png|heic|heif|webp|gif|bmp|tiff|tif|jfif|avif|dng|raw|cr2|cr3|nef|arw|orf|rw2|pef|srw|raf|mp4|mov|mkv|avi|m4v|3gp|3g2|wmv|webm|mpg|mpeg|mts|m2ts|ts|flv|vob)$'
 
 is_media_file() {
     local fpath="$1"
@@ -1193,6 +1206,10 @@ EOF
         return
     fi
 
+    size_bytes=$(stat -c%s "$fpath" 2>/dev/null || stat -f%z "$fpath" 2>/dev/null || echo 0)
+    local upload_signature
+    upload_signature=$(stat -c '%s:%y' "$fpath" 2>/dev/null || stat -f '%z:%m' "$fpath" 2>/dev/null || echo "")
+
     # Prepare units and baseline estimation
     local bar_width=14
     local is_mb=1
@@ -1234,7 +1251,24 @@ EOF
         extra_upload_args+=(--album "$ALBUM_NAME")
     fi
 
-    run_gotohp upload --no-tui "${extra_upload_args[@]+"${extra_upload_args[@]}"}" "$fpath" > "$out_tmp" 2>&1 &
+    # JFIF is plain JPEG, but gotohp/Google Photos reject the extension: upload a .jpg copy
+    local upload_src="$fpath"
+    local jfif_tmp_dir=""
+    case "${fpath##*.}" in
+        [jJ][fF][iI][fF])
+            jfif_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/gotohp_jfif_XXXXXX")"
+            local jfif_base
+            jfif_base="$(basename "$fpath")"
+            upload_src="$jfif_tmp_dir/${jfif_base%.*}.jpg"
+            if ! cp -p "$fpath" "$upload_src" 2>/dev/null; then
+                rm -rf "$jfif_tmp_dir" 2>/dev/null || true
+                jfif_tmp_dir=""
+                upload_src="$fpath"
+            fi
+            ;;
+    esac
+
+    run_gotohp upload --no-tui "${extra_upload_args[@]+"${extra_upload_args[@]}"}" "$upload_src" > "$out_tmp" 2>&1 &
     local upload_pid=$!
     CURRENT_UPLOAD_PID="$upload_pid"
 
@@ -1314,8 +1348,8 @@ EOF
         sleep 0.2
     done
 
-    wait "$upload_pid" 2>/dev/null || true
-    local exit_code=$?
+    local exit_code=0
+    wait "$upload_pid" 2>/dev/null || exit_code=$?
     if [ "$timed_out" -eq 1 ]; then
         exit_code=124
     fi
@@ -1332,6 +1366,9 @@ EOF
         rm -f "$out_tmp" 2>/dev/null || true
     fi
     CURRENT_UPLOAD_TMP=""
+    if [ -n "$jfif_tmp_dir" ]; then
+        rm -rf "$jfif_tmp_dir" 2>/dev/null || true
+    fi
 
     local mkey=""
     mkey="$(echo "$output" | grep -o '"mediaKey": *"[^"]*"' | head -n1 | cut -d'"' -f4 || echo "")"
@@ -1382,7 +1419,28 @@ EOF
             echo "  [$done_bar] 100.0% [OK] Uploaded in ${duration}s${avg_speed}: $fname ($total_formatted $unit_name)"
         fi
         write_log "SUCCESS | $fname ($total_formatted $unit_name in ${duration}s$avg_speed)" "OK"
-        save_upload "$fpath" "$mkey" "$fname" "$size_bytes"
+        local source_changed=0
+        if [ "$DELETE_FROM_HOST" -eq 1 ] && [ -f "$fpath" ]; then
+            local current_signature
+            current_signature=$(stat -c '%s:%y' "$fpath" 2>/dev/null || stat -f '%z:%m' "$fpath" 2>/dev/null || echo "")
+            if [ -z "$upload_signature" ] || [ "$current_signature" != "$upload_signature" ]; then
+                source_changed=1
+            fi
+        fi
+
+        if [ "$source_changed" -eq 1 ]; then
+            write_log "Source changed during upload; keeping local file and queueing it again: $fname" "WARN"
+            save_retry "$fpath" 0
+        else
+            save_upload "$fpath" "$mkey" "$fname" "$size_bytes"
+            if [ "$DELETE_FROM_HOST" -eq 1 ] && [ -f "$fpath" ]; then
+                if rm -f -- "$fpath"; then
+                    write_log "Deleted source after successful upload: $fname" "OK"
+                else
+                    write_log "Failed to delete uploaded source: $fpath" "ERROR"
+                fi
+            fi
+        fi
     else
         if [ "$timed_out" -eq 1 ]; then
             if [ -t 1 ]; then

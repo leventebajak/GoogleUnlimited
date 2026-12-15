@@ -36,13 +36,17 @@ $scriptContent = [System.IO.File]::ReadAllText($watchScript)
 $hasSweepConst = $scriptContent -match '\$script:SWEEP_INTERVAL_SECS\s*=\s*900'
 Assert-Condition "Sweep interval is configured to 900 seconds (15 minutes)" $hasSweepConst
 
-# Check safety sweep filters out duplicates before logging
-$hasSweepDuplicateCheck = $scriptContent -match 'Where-Object\s*\{\s*-not\s*\(Test-IsDuplicateUpload\s*\$_\.FullName\)\s*\}'
+# Check safety sweep uses the de-duplicating parallel scanner (never forced)
+$hasSweepDuplicateCheck = $scriptContent -match 'Invoke-MediaScan\s+-Dirs\s+\$script:WATCH_DIRS\s+-Force\s+\$false'
 Assert-Condition "Safety sweep checks deduplication before logging and invoking upload" $hasSweepDuplicateCheck
 
-# Check startup scan filters out duplicates
-$hasStartupDuplicateCheck = $scriptContent -match 'Where-Object\s*\{\s*\$ForceResync\s*-or\s*\(-not\s*\(Test-IsDuplicateUpload\s*\$_\.FullName\)\)\s*\}'
+# Check startup scan uses the parallel scanner, honouring -ForceResync
+$hasStartupDuplicateCheck = $scriptContent -match 'Invoke-MediaScan\s+-Dirs\s+\$script:WATCH_DIRS\s+-Force\s+\(\[bool\]\$ForceResync\)'
 Assert-Condition "Startup scan filters out already uploaded files to prevent redundant passes" $hasStartupDuplicateCheck
+
+# Check scanner falls back to the full duplicate check when the DB is unavailable
+$hasScanFallback = $scriptContent -match '"check"\s*\{\s*if\s*\(\$Force\s*-or\s*-not\s*\(Test-IsDuplicateUpload\s*\$item\.Path\)\)'
+Assert-Condition "Scanner falls back to Test-IsDuplicateUpload when it cannot read the database" $hasScanFallback
 
 # Check Garbage Collection hint is present after sweep
 $hasGcHint = $scriptContent -match '\[System\.GC\]::Collect\(\)'

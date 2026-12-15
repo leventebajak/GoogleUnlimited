@@ -23,7 +23,7 @@
 - [Folder Monitoring & Supported Media](#folder-monitoring--supported-media)
   - [Monitored Folders](#monitored-folders)
   - [Custom Watch Folders (`watch_dirs.txt`)](#custom-watch-folders-watch_dirstxt)
-  - [Supported Media Formats](#supported-media-formats-41-formats)
+  - [Supported Media Formats](#supported-media-formats-39-formats)
   - [File Readiness & Lock Detection](#file-readiness--lock-detection)
 - [Background Operation](#background-operation)
   - [Windows (Native Silent & Startup Shortcut)](#windows-background-operation)
@@ -63,6 +63,8 @@ The upload engine communicates directly with Google's mobile upload endpoints us
   - Verifies file size stability across multiple sampling checks and tests for exclusive write access before uploading. This prevents uploading partial files during active web downloads, screen recordings (OBS, Xbox Game Bar), or video rendering exports.
 - **Automatic Retry Queue**:
   - Upload failures are stored in a persistent `retry_queue` table and automatically retried every 30 seconds for up to 3 attempts before logging a permanent failure.
+- **Optional Source Cleanup**:
+  - When `preferences.delete_from_host: true` is set in `gotohp.config`, the watcher removes an unchanged local file only after the upload reports success. Failed uploads and files modified during upload are retained.
 - **Background Startup Automation**:
   - **Windows**: Native invisible background execution via PowerShell hidden window style (`GoogleUnlimited.bat silent`) and Windows Startup shortcut automation (`GoogleUnlimited.lnk`). Zero reliance on legacy script hosts.
   - **macOS**: Native user `launchd` LaunchAgent service management.
@@ -257,6 +259,8 @@ You can also run commands directly from the command prompt or terminal:
 | `GoogleUnlimited.bat resync` | `.\WatchAndUpload.ps1 -ForceResync` | `[10]` | Perform a full scan and force re-sync of all media across watched directories. |
 | `GoogleUnlimited.bat update` | `.\WatchAndUpload.ps1 -UpdateApp` | `[11]` | Check and apply application updates safely while preserving configs & database. |
 
+**Performance options (Windows):** the startup scan and the 15-minute safety sweep walk the watched folders on several threads (`-ScanThreads N`, default: CPU cores, 2 to 8), and up to `-ParallelUploads N` files (default 3, max 8) upload at the same time. Uploads begin while the scan is still running. Files whose size and modification time match the upload history are not re-hashed, so after the first run a startup scan only reads folder listings.
+
 ---
 
 ### macOS & Linux (`google-unlimited.sh`)
@@ -355,12 +359,14 @@ When a `watch_dirs.txt` file exists in the repository root, the watcher switches
 
 ---
 
-### Supported Media Formats (41 Formats)
+### Supported Media Formats (39 Formats)
 
 Files are checked against a verified whitelist of extensions (case-insensitive) and must be at least 10 KB in size:
 
-- **Standard Photos & Images (14)**:  
-  `.jpg`, `.jpeg`, `.png`, `.heic`, `.heif`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.tif`, `.svg`, `.ico`, `.jfif`, `.avif`
+- **Standard Photos & Images (12)**:  
+  `.jpg`, `.jpeg`, `.png`, `.heic`, `.heif`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.tif`, `.jfif` (uploaded as a `.jpg` copy), `.avif`
+
+  `.svg` and `.ico` are skipped: they are vector graphics and icons, not photos.
 - **Camera RAW Formats (11)**:  
   `.dng`, `.raw`, `.cr2`, `.cr3` (Canon), `.nef` (Nikon), `.arw` (Sony), `.orf` (Olympus), `.rw2` (Panasonic), `.pef` (Pentax), `.srw` (Samsung), `.raf` (Fujifilm)
 - **Videos (16)**:  
