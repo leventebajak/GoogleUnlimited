@@ -16,6 +16,8 @@ if ($parseErrors.Count -gt 0) { throw "WatchAndUpload.ps1 contains parse errors:
 
 $fnNames = @("Request-Upload", "Get-FileReadiness", "New-UploadEntry", "Remove-UploadEntry", "Start-UploadJob",
              "Get-UploadProgressLine", "Show-UploadProgress", "Get-UploadResults", "Complete-UploadJob",
+             "Initialize-ProcessIoCounters", "Update-JobProgress", "Format-Bytes", "Get-BacklogLine",
+             "Test-PanelSupported", "Clear-UploadPanel", "Clear-ProgressOutput",
              "Update-UploadPool", "Wait-UploadPool", "Format-WindowsArgument", "Format-RemainingTime",
              "Safe-ConsoleWrite", "Test-IsSymlinkOrJunction", "Get-FileHashSafe")
 foreach ($functionName in $fnNames) {
@@ -58,6 +60,8 @@ function Reset-PoolState {
     $script:readyState  = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)
     $script:uploadQueue   = New-Object 'System.Collections.Generic.Queue[object]'
     $script:activeUploads = New-Object 'System.Collections.Generic.List[object]'
+    $script:uploadStats = [pscustomobject]@{ QueuedFiles = 0; QueuedBytes = 0.0; DoneFiles = 0; DoneBytes = 0.0; Uploaded = 0; UploadedBytes = 0.0; AlreadyInLibrary = 0; Failed = 0 }
+    $script:panelLines = 0
     if ([System.IO.File]::Exists($callLog)) { [System.IO.File]::Delete($callLog) }
 }
 
@@ -95,7 +99,17 @@ try {
     [System.IO.File]::WriteAllText($fake, @'
 $paths = @($args | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
 $start = [DateTime]::UtcNow.Ticks
-Start-Sleep -Milliseconds 1200
+# Like gotohp: read each file once to hash it; files not yet in the library are read again while "sending"
+foreach ($p in $paths) { $null = [System.IO.File]::ReadAllBytes($p) }
+Start-Sleep -Milliseconds 600
+foreach ($p in $paths) {
+    if ($p -like "*inlib*") { continue }
+    $fs = [System.IO.File]::OpenRead($p)
+    $buf = New-Object byte[] 1048576
+    while ($fs.Read($buf, 0, $buf.Length) -gt 0) { if ($fs.Length -gt 2MB) { Start-Sleep -Milliseconds 80 } }
+    $fs.Dispose()
+}
+Start-Sleep -Milliseconds 600
 $allExist = -not ($paths | Where-Object { -not (Test-Path -LiteralPath $_) })
 $line = "$start|$([DateTime]::UtcNow.Ticks)|$($paths.Count)|$($paths -join ';')|$allExist"
 for ($i = 0; $i -lt 50; $i++) { try { [System.IO.File]::AppendAllText($env:GU_CALL_LOG, $line + [Environment]::NewLine); break } catch { Start-Sleep -Milliseconds 20 } }
@@ -121,6 +135,9 @@ $results = foreach ($p in $paths) {
     $script:BATCH_FILE_MAX_BYTES = 50MB
     $script:READY_TIMEOUT_SECS = 90
     $script:lastProgressRender = [DateTime]::MinValue
+    $script:panelLines = 0
+    $script:panelSupported = $false   # tests capture output: use the single-line fallback
+    $script:ioCountersAvailable = $null
     $script:EXT = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($e in @(".jpg", ".jfif")) { $null = $script:EXT.Add($e) }
     $script:JPEG_ALIAS_EXT = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -210,6 +227,42 @@ $results = foreach ($p in $paths) {
     [System.IO.File]::SetLastWriteTimeUtc($busy, [DateTime]::UtcNow.AddMinutes(-1))
     $null = Invoke-Pool
     Assert-Condition "Locked file uploads once the writer closes it" (@($script:saved | Where-Object { $_.Path -eq $busy }).Count -eq 1)
+
+    # -----------------------------------------------------------------
+    Write-Host "`nTest Set 6: Real progress from disk-read counters" -ForegroundColor Yellow
+    Reset-PoolState
+    $big = Join-Path $tempRoot "bigphoto.jpg"
+    $rnd = New-Object byte[] (16MB); (New-Object System.Random 7).NextBytes($rnd)
+    [System.IO.File]::WriteAllBytes($big, $rnd)
+    [System.IO.File]::SetLastWriteTimeUtc($big, [DateTime]::UtcNow.AddMinutes(-5))
+    $known = Join-Path $tempRoot "inlib_photo.jpg"
+    [System.IO.File]::WriteAllBytes($known, $rnd[0..(8MB - 1)])
+    [System.IO.File]::SetLastWriteTimeUtc($known, [DateTime]::UtcNow.AddMinutes(-5))
+    Request-Upload $big -PreChecked
+    Request-Upload $known -PreChecked
+    $phases = New-Object 'System.Collections.Generic.HashSet[string]'
+    $midUpload = $false
+    $backlogLine = ""
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ((Update-UploadPool) -gt 0 -and $sw.Elapsed.TotalSeconds -lt 60) {
+        foreach ($j in $script:activeUploads) {
+            Update-JobProgress $j
+            if ($j.Real) { $null = $phases.Add($j.Phase) }
+            if ($j.Real -and $j.Phase -eq "uploading" -and $j.SentBytes -gt 1MB -and $j.SentBytes -lt ($j.FileBytes - 1MB)) { $midUpload = $true }
+        }
+        if (-not $backlogLine -and $script:activeUploads.Count -gt 0) { $backlogLine = Get-BacklogLine }
+        Start-Sleep -Milliseconds 50
+    }
+    Write-Host ""
+    Assert-Condition "Disk-read counters are available" ($script:ioCountersAvailable -eq $true)
+    Assert-Condition "Progress went through checking and uploading phases" ($phases.Contains("checking") -and $phases.Contains("uploading")) ($phases -join ",")
+    Assert-Condition "Progress showed real partial bytes mid-upload" $midUpload
+    Assert-Condition "File read only once is reported as already in the library" ($script:uploadStats.AlreadyInLibrary -eq 1) "already=$($script:uploadStats.AlreadyInLibrary)"
+    Assert-Condition "File read twice is reported as uploaded" ($script:uploadStats.Uploaded -eq 1 -and $script:uploadStats.UploadedBytes -eq 16MB) "uploaded=$($script:uploadStats.Uploaded)"
+    Assert-Condition "Backlog line shows file and byte totals" ($backlogLine -match "of 2 files" -and $backlogLine -match "24[.,]0 MB") $backlogLine
+    Assert-Condition "Both files recorded as uploaded in the database" ($script:saved.Count -eq 2)
+    $line = Get-UploadProgressLine ([pscustomobject]@{ Name = "x.jpg"; FileBytes = 10MB; SentBytes = 5MB; Speed = 1MB; Phase = "uploading" })
+    Assert-Condition "Progress line shows percent, bytes, speed and time left" ($line -match "50%" -and $line -match "5[.,]0 MB / 10[.,]0 MB" -and $line -match "1[.,]0 MB/s" -and $line -match "left") $line
 } finally {
     Remove-Item Env:GU_CALL_LOG -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue

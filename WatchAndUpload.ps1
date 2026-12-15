@@ -953,6 +953,10 @@ try {
     $script:queuedPaths    = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $script:activeUploads  = New-Object 'System.Collections.Generic.List[object]'
     $script:lastProgressRender = [DateTime]::MinValue
+    $script:panelLines = 0
+    $script:panelSupported = $null
+    $script:ioCountersAvailable = $null
+    $script:uploadStats = [pscustomobject]@{ QueuedFiles = 0; QueuedBytes = 0.0; DoneFiles = 0; DoneBytes = 0.0; Uploaded = 0; UploadedBytes = 0.0; AlreadyInLibrary = 0; Failed = 0 }
     $script:BAR_WIDTH = 14
     $script:BATCH_MAX = 20                 # files per gotohp process when a backlog is queued
     $script:BATCH_FILE_MAX_BYTES = 50MB    # larger files are always uploaded on their own
@@ -1039,6 +1043,11 @@ try {
         } catch {
             return ""
         }
+    }
+
+    # Removes the live upload panel / progress line so a permanent line can be printed
+    function Clear-ProgressOutput {
+        if ($script:panelLines -gt 0) { Clear-UploadPanel } else { Safe-ConsoleWrite "" }
     }
 
     function Safe-ConsoleWrite([string]$text) {
@@ -1293,7 +1302,7 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
         }
 
         # Clear an in-place upload progress line so the log entry starts on a clean line
-        if ($script:activeUploads -and $script:activeUploads.Count -gt 0) { Safe-ConsoleWrite "" }
+        if ($script:activeUploads -and $script:activeUploads.Count -gt 0) { Clear-ProgressOutput }
         switch ($level) {
             "ERROR" { Write-Host $line -ForegroundColor Red }
             "WARN"  { Write-Host $line -ForegroundColor DarkYellow }
@@ -1634,11 +1643,20 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
         # A pre-checked scan result can be stale if the same file finished uploading meanwhile
         if ($PreChecked -and -not $ForceResync -and $script:history.Contains($path)) { return }
         if (-not $script:queuedPaths.Add($path)) { return }
+        # A new burst after an idle period starts fresh totals for the backlog line
+        if ($script:activeUploads.Count -eq 0 -and $script:uploadQueue.Count -eq 0) {
+            $script:uploadStats = [pscustomobject]@{ QueuedFiles = 0; QueuedBytes = 0.0; DoneFiles = 0; DoneBytes = 0.0; Uploaded = 0; UploadedBytes = 0.0; AlreadyInLibrary = 0; Failed = 0 }
+        }
+        $reqLen = 0
+        try { $reqLen = (New-Object System.IO.FileInfo($path)).Length } catch {}
+        $script:uploadStats.QueuedFiles++
+        $script:uploadStats.QueuedBytes += $reqLen
         $script:uploadQueue.Enqueue([pscustomobject]@{
             Path       = $path
             PreChecked = [bool]$PreChecked
             NotBefore  = [DateTime]::MinValue
             FirstTry   = [DateTime]::MinValue
+            Length     = $reqLen
         })
     }
 
@@ -1763,16 +1781,13 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
             $totalBytes = [double]0
             foreach ($e in $entries) { $totalBytes += $e.UploadLength }
 
-            Safe-ConsoleWrite ""
-            Write-Host ""
-            $stamp = Get-Date -Format 'HH:mm:ss'
-            if ($entries.Count -eq 1) {
+            # During a large backlog the panel already shows what is being uploaded; only
+            # announce individual files when the watcher picks up something new
+            if ($script:uploadStats.QueuedFiles -le $script:UPLOAD_SLOTS -and $entries.Count -eq 1) {
+                Clear-ProgressOutput
                 $e = $entries[0]
-                $sizeLabel = if ($e.UploadLength -lt 1MB) { "$([Math]::Round($e.UploadLength / 1KB, 1)) KB" } else { "$([Math]::Round($e.UploadLength / 1MB, 2)) MB" }
-                Write-Host "[$stamp] Detected  : $($e.Name) ($sizeLabel)" -ForegroundColor Cyan
-                Write-Host "             Path      : $($e.Path)"         -ForegroundColor DarkGray
-            } else {
-                Write-Host "[$stamp] Batch     : $($entries.Count) files ($([Math]::Round($totalBytes / 1MB, 1)) MB) - $(@($entries | Select-Object -First 3 | ForEach-Object { $_.Name }) -join ', ')$(if ($entries.Count -gt 3) { ', ...' })" -ForegroundColor Cyan
+                Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Detected  : $($e.Name) ($(Format-Bytes $e.UploadLength))" -ForegroundColor Cyan
+                Write-Host "             Path      : $($e.Path)" -ForegroundColor DarkGray
             }
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -1834,7 +1849,18 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
             $timeout = 0
             foreach ($e in $entries) { $timeout += [Math]::Max(600, [int]($e.UploadLength / 50KB)) }
 
+            $ioHandle = [IntPtr]::Zero
+            if (Initialize-ProcessIoCounters) { try { $ioHandle = $proc.Handle } catch {} }
+
             return [pscustomobject]@{
+                IoHandle       = $ioHandle
+                ReadBytes      = 0.0
+                SentBytes      = 0.0
+                LastSent       = 0.0
+                LastSampleSec  = 0.0
+                Speed          = 0.0
+                Phase          = "checking"
+                Real           = $false
                 Entries        = $entries
                 Name           = $(if ($entries.Count -eq 1) { $entries[0].Name } else { "batch of $($entries.Count)" })
                 Proc           = $proc
@@ -1856,67 +1882,180 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
         }
     }
 
-    function Get-UploadProgressLine($job) {
-        $elapsedSec = $job.Stopwatch.Elapsed.TotalSeconds
-        $estTotalSec = $job.EstTotalSec
-        $fileBytes = $job.FileBytes
-
-        # Adaptive monotonic progression for smooth, realistic upload tracking without unmanaged code
-        $ratio = 0.0
-        if ($elapsedSec -lt $estTotalSec) {
-            $ratio = [Math]::Min(0.90, [Math]::Max(0.01, ($elapsedSec / $estTotalSec) * 0.90))
-        } else {
-            $overSec = $elapsedSec - $estTotalSec
-            $ratio = 0.90 + (0.09 * (1.0 - [Math]::Exp(-$overSec / [Math]::Max(30.0, $estTotalSec))))
-        }
-        $uploadedBytes = [Math]::Min($fileBytes * 0.99, $fileBytes * $ratio)
-
-        $pct = [Math]::Round($ratio * 100.0, 1)
-        $filled = [int][Math]::Floor($ratio * $script:BAR_WIDTH)
-        $filled = [Math]::Max(0, [Math]::Min($script:BAR_WIDTH, $filled))
-        $bar = ("#" * $filled) + ("-" * ($script:BAR_WIDTH - $filled))
-
-        $currFormatted = [Math]::Round($uploadedBytes / $job.UnitDiv, 1).ToString("0.0")
-        $pctStr = ($pct.ToString("0.0")).PadLeft(5)
-
-        $timeStr = "$([Math]::Round($elapsedSec, 1).ToString('0.0'))s"
-        $etaStr = ""
-        if ($ratio -ge 0.99) {
-            $etaStr = ", finalizing..."
-        } elseif ($ratio -gt 0.03 -and $elapsedSec -gt 0.8) {
-            $speedBytes = $uploadedBytes / $elapsedSec
-            $remainBytes = [Math]::Max(0.0, $fileBytes - $uploadedBytes)
-            if ($speedBytes -gt 1024) {
-                $remainSec = $remainBytes / $speedBytes
-                $etaStr = ", " + (Format-RemainingTime $remainSec)
+    # -----------------------------------------------------------------
+    # Upload progress: real bytes from gotohp's disk-read counter.
+    # gotohp reads each file twice: once to hash it (checked against the library), then
+    # again while sending it, in step with the network. So for a job of B bytes:
+    #   read <= B        -> "checking" (hashing / asking Google)
+    #   B < read < 2B    -> "uploading", sent ~ read - B
+    #   read >= 2B       -> "finishing"
+    # A file already in the library is only read once.
+    # -----------------------------------------------------------------
+    function Initialize-ProcessIoCounters {
+        if ($null -ne $script:ioCountersAvailable) { return $script:ioCountersAvailable }
+        $script:ioCountersAvailable = $false
+        try {
+            if (-not ("GuProcIo" -as [type])) {
+                Add-Type -ErrorAction Stop -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class GuProcIo {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct IO_COUNTERS { public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetProcessIoCounters(IntPtr hProcess, out IO_COUNTERS counters);
+    public static long ReadBytes(IntPtr hProcess) {
+        IO_COUNTERS c;
+        return GetProcessIoCounters(hProcess, out c) ? (long)c.ReadBytes : -1;
+    }
+}
+"@
             }
+            $script:ioCountersAvailable = $true
+        } catch {
+            Write-Log "Real upload progress unavailable (falling back to estimates): $($_.Exception.Message)" "WARN"
         }
-
-        return "  [$bar] $pctStr% | $currFormatted / $($job.TotalFormatted) $($job.UnitName) ($timeStr$etaStr)"
+        return $script:ioCountersAvailable
     }
 
-    function Show-UploadProgress {
-        $count = $script:activeUploads.Count
-        if ($count -eq 0) { return }
-        $now = [DateTime]::UtcNow
-        if (($now - $script:lastProgressRender).TotalMilliseconds -lt 150) { return }
-        $script:lastProgressRender = $now
-
-        if ($count -eq 1) {
-            Safe-ConsoleWrite ((Get-UploadProgressLine $script:activeUploads[0]).PadRight(68))
+    # Samples the job's read counter and updates its progress state.
+    function Update-JobProgress($job) {
+        $now = $job.Stopwatch.Elapsed.TotalSeconds
+        $total = [double][Math]::Max(1, $job.FileBytes)
+        $read = -1
+        if ($job.IoHandle -ne [IntPtr]::Zero) {
+            try { $read = [GuProcIo]::ReadBytes($job.IoHandle) } catch { $read = -1 }
+        }
+        if ($read -ge 0) {
+            $job.ReadBytes = [Math]::Max($job.ReadBytes, $read)
+            $sent = [Math]::Min($total, [Math]::Max(0.0, $job.ReadBytes - $total))
+            $dt = $now - $job.LastSampleSec
+            if ($dt -ge 0.5) {
+                $rate = ($sent - $job.LastSent) / $dt
+                $job.Speed = if ($job.Speed -le 0) { $rate } else { ($job.Speed * 0.6) + ($rate * 0.4) }
+                $job.LastSent = $sent
+                $job.LastSampleSec = $now
+            }
+            $job.SentBytes = $sent
+            $job.Phase = if ($job.ReadBytes -lt $total) { "checking" } elseif ($sent -ge $total) { "finishing" } else { "uploading" }
+            $job.Real = $true
             return
         }
 
-        $parts = foreach ($job in $script:activeUploads) {
-            "$($job.Name) $([int]$job.Stopwatch.Elapsed.TotalSeconds)s"
+        # Fallback: adaptive estimate (monotonic, never stalls below 99%)
+        $estTotalSec = $job.EstTotalSec
+        if ($now -lt $estTotalSec) {
+            $ratio = [Math]::Min(0.90, [Math]::Max(0.01, ($now / $estTotalSec) * 0.90))
+        } else {
+            $overSec = $now - $estTotalSec
+            $ratio = 0.90 + (0.09 * (1.0 - [Math]::Exp(-$overSec / [Math]::Max(30.0, $estTotalSec))))
         }
+        $job.SentBytes = [Math]::Min($total * 0.99, $total * $ratio)
+        $job.Speed = if ($now -gt 0.8) { $job.SentBytes / $now } else { 0 }
+        $job.Phase = if ($ratio -ge 0.99) { "finishing" } else { "uploading" }
+        $job.Real = $false
+    }
+
+    function Format-Bytes([double]$b) {
+        if ($b -ge 1GB) { return "{0:0.00} GB" -f ($b / 1GB) }
+        if ($b -ge 1MB) { return "{0:0.0} MB" -f ($b / 1MB) }
+        return "{0:0} KB" -f ($b / 1KB)
+    }
+
+    function Get-UploadProgressLine($job) {
+        $total = [double][Math]::Max(1, $job.FileBytes)
+        $ratio = [Math]::Max(0.0, [Math]::Min(1.0, $job.SentBytes / $total))
+        $filled = [Math]::Max(0, [Math]::Min($script:BAR_WIDTH, [int][Math]::Floor($ratio * $script:BAR_WIDTH)))
+        $bar = ("#" * $filled) + ("-" * ($script:BAR_WIDTH - $filled))
+        $pct = ("{0:0}%" -f ($ratio * 100)).PadLeft(4)
+        $detail = switch ($job.Phase) {
+            "checking"  { "checking library..." }
+            "finishing" { "finishing..." }
+            default {
+                $s = "$(Format-Bytes $job.SentBytes) / $(Format-Bytes $total)"
+                if ($job.Speed -gt 1KB) {
+                    $s += "  $(Format-Bytes $job.Speed)/s  " + (Format-RemainingTime (($total - $job.SentBytes) / $job.Speed))
+                }
+                $s
+            }
+        }
+        $name = $job.Name
+        if ($name.Length -gt 28) { $name = $name.Substring(0, 25) + "..." }
+        return "  [$bar] $pct  $($name.PadRight(28))  $detail"
+    }
+
+    function Get-BacklogLine {
+        $st = $script:uploadStats
+        $activeTotal = 0.0; $activeSent = 0.0; $speed = 0.0
+        foreach ($job in $script:activeUploads) { $activeTotal += $job.FileBytes; $activeSent += $job.SentBytes; if ($job.Speed -gt 0) { $speed += $job.Speed } }
+        $doneFiles = $st.DoneFiles
+        $doneBytes = $st.DoneBytes + $activeSent
+        $allBytes = [Math]::Max($doneBytes, $st.QueuedBytes)
+        $line = "  Uploading $doneFiles of $($st.QueuedFiles) files | $(Format-Bytes $doneBytes) of $(Format-Bytes $allBytes)"
+        $left = $allBytes - $doneBytes
+        if ($speed -gt 1KB -and $left -gt 0) { $line += " | " + (Format-RemainingTime ($left / $speed)) }
         $queued = $script:uploadQueue.Count
-        $head = "  [$count uploading" + $(if ($queued -gt 0) { " | $queued queued" } else { "" }) + "] "
-        $line = $head + ($parts -join ", ")
+        if ($queued -gt 0) { $line += " | $queued waiting" }
+        return $line
+    }
+
+    # The live panel is redrawn in place with ANSI cursor movement. Anything permanent
+    # (log lines, results) first clears it via Clear-UploadPanel, then the panel is redrawn.
+    function Test-PanelSupported {
+        if ($null -ne $script:panelSupported) { return $script:panelSupported }
+        $ok = $false
+        try {
+            $ok = [Environment]::UserInteractive -and -not [Console]::IsOutputRedirected -and
+                  $Host.UI.SupportsVirtualTerminal -and ([Console]::WindowWidth -gt 0)
+        } catch { $ok = $false }
+        $script:panelSupported = [bool]$ok
+        return $script:panelSupported
+    }
+
+    function Clear-UploadPanel {
+        if ($script:panelLines -le 0) { return }
+        $esc = [char]27
+        try {
+            [Console]::Write("`r$esc[2K")
+            for ($i = 1; $i -lt $script:panelLines; $i++) { [Console]::Write("$esc[1A$esc[2K") }
+            [Console]::Write("`r")
+        } catch {}
+        $script:panelLines = 0
+    }
+
+    function Show-UploadProgress([switch]$Force) {
+        $count = $script:activeUploads.Count
+        $now = [DateTime]::UtcNow
+        if (-not $Force -and ($now - $script:lastProgressRender).TotalMilliseconds -lt 250) { return }
+        $script:lastProgressRender = $now
+        foreach ($job in $script:activeUploads) { Update-JobProgress $job }
+
+        if ($count -eq 0) {
+            Clear-UploadPanel
+            return
+        }
+
         $width = 120
         try { $width = [Math]::Max(40, [Console]::WindowWidth - 1) } catch {}
-        if ($line.Length -gt $width) { $line = $line.Substring(0, $width - 3) + "..." }
-        Safe-ConsoleWrite $line
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        $st = $script:uploadStats
+        if ($st.QueuedFiles -gt 1) { $lines.Add((Get-BacklogLine)) }
+        foreach ($job in $script:activeUploads) { $lines.Add((Get-UploadProgressLine $job)) }
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i].Length -gt $width) { $lines[$i] = $lines[$i].Substring(0, $width - 3) + "..." }
+        }
+
+        if (-not (Test-PanelSupported)) {
+            # No cursor control: a single rewritten line (backlog summary or the one upload)
+            Safe-ConsoleWrite $lines[0]
+            return
+        }
+        $esc = [char]27
+        Clear-UploadPanel
+        try {
+            [Console]::Write(($lines -join "`n"))
+            $script:panelLines = $lines.Count
+        } catch {}
     }
 
     # Parses gotohp's --no-tui JSON summary into per-file results keyed by uploaded path.
@@ -1962,8 +2101,14 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
             $timedOut = $job.TimedOut
             $exitCode = if ($timedOut) { -1 } else { $proc.ExitCode }
             $totalTime = [Math]::Round($job.Stopwatch.Elapsed.TotalSeconds, 1)
-            $doneBar = "#" * $script:BAR_WIDTH
             $results = Get-UploadResults $stdout
+            Clear-ProgressOutput
+
+            # A file already in the library is read once (hash) and never sent: tell the user so
+            if ($job.IoHandle -ne [IntPtr]::Zero) {
+                try { $job.ReadBytes = [Math]::Max($job.ReadBytes, [GuProcIo]::ReadBytes($job.IoHandle)) } catch {}
+            }
+            $alreadyInLibrary = $job.IoHandle -ne [IntPtr]::Zero -and $job.FileBytes -gt 0 -and $job.ReadBytes -lt ($job.FileBytes * 1.5)
 
             # Whole-output interpretation, used when gotohp gives no per-file result for a single file
             $mediaKey = ""
@@ -2008,22 +2153,23 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
                     $entryErr = if ($timedOut) { "batch timed out" } elseif ($cliErr) { $cliErr } else { "no result reported by gotohp" }
                 }
 
+                $script:uploadStats.DoneFiles++
+                $script:uploadStats.DoneBytes += $entry.UploadLength
+
                 if ($isSuccess) {
                     $okCount++
+                    if ($alreadyInLibrary) { $script:uploadStats.AlreadyInLibrary++ } else { $script:uploadStats.Uploaded++; $script:uploadStats.UploadedBytes += $entry.UploadLength }
                     $fileInfo = New-Object System.IO.FileInfo($path)
                     $sourceChanged = $script:DELETE_FROM_HOST -and $fileInfo.Exists -and (
                         $fileInfo.Length -ne $entry.UploadLength -or $fileInfo.LastWriteTimeUtc -ne $entry.UploadLastWriteUtc
                     )
-                    if ($entries.Count -eq 1) {
-                        $avgSpeed = if ($totalTime -gt 0 -and $job.FileBytes -gt 0) {
-                            $speed = $job.FileBytes / $totalTime
-                            if ($speed -ge 1MB) { " ($([Math]::Round($speed / 1MB, 1)) MB/s)" } else { " ($([Math]::Round($speed / 1KB, 1)) KB/s)" }
-                        } else { "" }
-                        Safe-ConsoleWrite ("  [$doneBar] 100.0% [OK] Uploaded in $($totalTime)s$($avgSpeed): $name ($($job.TotalFormatted) $($job.UnitName))".PadRight(70))
-                        Write-Host ""
-                        Write-Log "SUCCESS | $name ($($job.TotalFormatted) $($job.UnitName) in $($totalTime)s$($avgSpeed))" "OK"
+                    if ($alreadyInLibrary) {
+                        Write-Log "ALREADY IN LIBRARY | $name ($(Format-Bytes $entry.UploadLength)) - recorded, nothing sent" "OK"
+                    } elseif ($entries.Count -eq 1) {
+                        $avgSpeed = if ($totalTime -gt 0 -and $job.FileBytes -gt 0) { ", $(Format-Bytes ($job.FileBytes / $totalTime))/s" } else { "" }
+                        Write-Log ("SUCCESS | $name ($(Format-Bytes $entry.UploadLength) in {0:0.0}s$avgSpeed)" -f $totalTime) "OK"
                     } else {
-                        Write-Log "SUCCESS | $name (batch)" "OK"
+                        Write-Log "SUCCESS | $name ($(Format-Bytes $entry.UploadLength), batch)" "OK"
                     }
                     if ($sourceChanged) {
                         Write-Log "Source changed during upload; keeping local file and queueing it again: $name" "WARN"
@@ -2036,6 +2182,7 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
                     continue
                 }
 
+                $script:uploadStats.Failed++
                 if ($skipReason) {
                     # gotohp deliberately refused the file: retrying will not help until it changes
                     Write-Log "SKIPPED by gotohp: $name ($skipReason) - not retried unless the file changes" "WARN"
@@ -2044,16 +2191,8 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
                     continue
                 }
 
-                if ($entries.Count -eq 1) {
-                    if ($timedOut) {
-                        Safe-ConsoleWrite ("  [--------------] TIMED OUT after $($totalTime)s: $name".PadRight(70))
-                        Write-Host ""
-                        Write-Log "TIMEOUT | Upload exceeded $($job.TimeoutSeconds)s threshold: $name" "ERROR"
-                    } else {
-                        Safe-ConsoleWrite ("  [--------------] FAILED in $($totalTime)s: $name".PadRight(70))
-                        Write-Host ""
-                        if ($entryErr) { Write-Log "CLI error for ${name}: $entryErr" "WARN" }
-                    }
+                if ($timedOut) {
+                    Write-Log "TIMEOUT | Upload exceeded $($job.TimeoutSeconds)s threshold: $name" "ERROR"
                 } elseif ($entryErr) {
                     Write-Log "CLI error for ${name}: $entryErr" "WARN"
                 }
@@ -2075,10 +2214,6 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
                 }
             }
 
-            if ($entries.Count -gt 1) {
-                Safe-ConsoleWrite ("  [$doneBar] Batch finished in $($totalTime)s: $okCount/$($entries.Count) uploaded".PadRight(70))
-                Write-Host ""
-            }
 
             if ($okCount -gt 0 -and $totalTime -ge 1.0 -and $job.FileBytes -ge 1MB) {
                 # Per-stream speed scaled by concurrency approximates total link throughput
@@ -2151,6 +2286,10 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
                 if ($entry) {
                     $entries.Add($entry)
                     if ($isLarge) { break }
+                } else {
+                    # Dropped (already uploaded, vanished, still locked...): no longer part of the backlog
+                    $script:uploadStats.DoneFiles++
+                    $script:uploadStats.DoneBytes += $req.Length
                 }
             }
             if ($entries.Count -gt 0) {
@@ -2693,15 +2832,22 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
     $scanSummary = Invoke-MediaScan -Dirs $script:WATCH_DIRS -Force ([bool]$ForceResync) `
         -OnNewFile { param($item) Request-Upload $item.Path -PreChecked } `
         -OnIdle { $null = Update-UploadPool }
-    Safe-ConsoleWrite ""
+    Clear-ProgressOutput
     Write-Log "Startup scan: $($scanSummary.Media) media file(s) checked in $($scanSummary.Seconds)s ($($scanSummary.Hashed) hashed), $($scanSummary.New) new$(if ($scanSummary.Failed -gt 0) { ", $($scanSummary.Failed) skipped after earlier permanent failures" })." "INFO"
 
     if ($scanSummary.New -eq 0 -and $script:uploadQueue.Count -eq 0 -and $script:activeUploads.Count -eq 0) {
         Write-Host "[Phase 1] [OK] Everything backed up - zero new files." -ForegroundColor Green
     } else {
         Wait-UploadPool
-        Safe-ConsoleWrite ""
-        Write-Host "[Phase 1] [OK] Startup sync complete ($($scanSummary.New) new file(s) found)." -ForegroundColor Green
+        Clear-ProgressOutput
+        $st = $script:uploadStats
+        $parts = @("$($st.Uploaded) uploaded ($(Format-Bytes $st.UploadedBytes))")
+        if ($st.AlreadyInLibrary -gt 0) { $parts += "$($st.AlreadyInLibrary) already in your library" }
+        if ($st.Failed -gt 0) { $parts += "$($st.Failed) failed (see status)" }
+        $skipped = $st.QueuedFiles - $st.Uploaded - $st.AlreadyInLibrary - $st.Failed
+        if ($skipped -gt 0) { $parts += "$skipped skipped (duplicates, moved or still in use)" }
+        Write-Host "[Phase 1] [OK] Startup sync complete: $($parts -join ', ')." -ForegroundColor Green
+        Write-Log "Startup sync: $($parts -join ', ')." "INFO"
     }
 
     # Phase 2 - Real-time watchers

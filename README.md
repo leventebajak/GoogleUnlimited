@@ -262,6 +262,7 @@ You can also run commands directly from the command prompt or terminal:
 **Performance options (Windows):** the startup scan and the 15-minute safety sweep walk the watched folders on several threads (`-ScanThreads N`, default: CPU cores, 2 to 8), and up to `-ParallelUploads N` files (default 3, max 8) upload at the same time. Uploads begin while the scan is still running. Files whose size and modification time match the upload history are not re-hashed, so after the first run a startup scan only reads folder listings.
 
 **Upload behaviour (Windows):**
+- Progress is real: it is read from how much of each file gotohp has read, which follows the bytes actually sent. In a console window, a live panel shows the overall backlog (files, size, time left) and one bar per running upload; photos Google already has are reported as "already in your library".
 - When many files are waiting (for example on a first run), small files are sent in batches of up to 20 per gotohp process, so start-up and sign-in happen once per batch. Files over 50 MB always go alone.
 - Photos already in your Google Photos library are recognised by gotohp from their hash and are not uploaded again; only a small check request (about 5 KB) is sent, and the file is recorded as backed up.
 - A file that is still being written no longer holds up other uploads; it is checked again every 2 seconds (up to 90 s) and then goes to the retry queue.
