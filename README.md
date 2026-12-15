@@ -301,6 +301,12 @@ You can execute any command directly from the shell:
 | `./google-unlimited.sh menu` | — | Explicitly open the interactive terminal menu. |
 | `./google-unlimited.sh help` | — | Display command-line usage information. |
 
+#### Fast startup scan & parallel uploads
+
+- **Timestamp skip:** each upload records the file's last-modified time in `gphotos.db` (`uploads.last_write_ticks`, the same UTC-ticks format Windows uses, so dual-boot sharing keeps working). On startup and on the 15-minute safety sweep, files whose path, size and timestamp match the record are skipped without hashing. A file with no recorded timestamp is hashed once. If the hash matches, its timestamp is saved, so the next scan skips it.
+- **Batched checks:** the scan lists all files with one `find`, reads the upload history with one `sqlite3` call and hashes only the files that still need a check, in parallel across CPU cores.
+- **Parallel uploads:** up to 3 uploads run at once, and they start while the scan is still running. Change this with `./google-unlimited.sh watch --jobs N` (1–16). With `--jobs 1`, uploads run one at a time and the live progress bar is shown.
+
 ---
 
 ## Folder Monitoring & Supported Media

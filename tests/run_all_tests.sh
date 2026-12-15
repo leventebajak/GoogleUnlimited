@@ -9,6 +9,7 @@ TEST_FILES=(
     "test_readiness.sh"
     "test_creds.sh"
     "test_dedup.sh"
+    "test_parallel_scan.sh"
     "test_permissions.sh"
     "test_process_stop.sh"
     "test_upload_progress.sh"
