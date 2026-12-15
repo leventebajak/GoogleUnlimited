@@ -29,3 +29,5 @@ $RECYCLE.BIN/
 # IDE Settings
 .vscode/
 .installed_commit
+watcher_state.json
+watcher_state.json.tmp

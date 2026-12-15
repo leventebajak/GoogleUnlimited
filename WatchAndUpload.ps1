@@ -37,6 +37,7 @@ if (-not $script:BASE) {
 }
 
 $script:DB = Join-Path $script:BASE "gphotos.db"
+$script:STATE_FILE = Join-Path $script:BASE "watcher_state.json"
 
 # Discover gotohp-cli executable
 $script:GOTOHP = $null
@@ -956,6 +957,10 @@ try {
     $script:panelLines = 0
     $script:panelSupported = $null
     $script:ioCountersAvailable = $null
+    $script:watcherPhase = "starting"
+    $script:watcherStartedAt = $null       # set when the watcher (not a status/log command) starts
+    $script:lastStateWrite = [DateTime]::MinValue
+    $script:scanState = [pscustomobject]@{ Active = $false; Checked = 0; New = 0 }
     $script:uploadStats = [pscustomobject]@{ QueuedFiles = 0; QueuedBytes = 0.0; DoneFiles = 0; DoneBytes = 0.0; Uploaded = 0; UploadedBytes = 0.0; AlreadyInLibrary = 0; Failed = 0 }
     $script:BAR_WIDTH = 14
     $script:BATCH_MAX = 20                 # files per gotohp process when a backlog is queued
@@ -2030,7 +2035,8 @@ public static class GuProcIo {
         $script:lastProgressRender = $now
         foreach ($job in $script:activeUploads) { Update-JobProgress $job }
 
-        if ($count -eq 0) {
+        $scanning = $script:scanState.Active -and $script:scanState.Checked -gt 0
+        if ($count -eq 0 -and -not $scanning) {
             Clear-UploadPanel
             return
         }
@@ -2039,7 +2045,8 @@ public static class GuProcIo {
         try { $width = [Math]::Max(40, [Console]::WindowWidth - 1) } catch {}
         $lines = New-Object 'System.Collections.Generic.List[string]'
         $st = $script:uploadStats
-        if ($st.QueuedFiles -gt 1) { $lines.Add((Get-BacklogLine)) }
+        if ($scanning) { $lines.Add("  Scanning: $($script:scanState.Checked) files checked, $($script:scanState.New) new so far") }
+        if ($st.QueuedFiles -gt 1 -and $count -gt 0) { $lines.Add((Get-BacklogLine)) }
         foreach ($job in $script:activeUploads) { $lines.Add((Get-UploadProgressLine $job)) }
         for ($i = 0; $i -lt $lines.Count; $i++) {
             if ($lines[$i].Length -gt $width) { $lines[$i] = $lines[$i].Substring(0, $width - 3) + "..." }
@@ -2056,6 +2063,127 @@ public static class GuProcIo {
             [Console]::Write(($lines -join "`n"))
             $script:panelLines = $lines.Count
         } catch {}
+    }
+
+    # -----------------------------------------------------------------
+    # Live state file: the watcher usually runs hidden, so every couple of seconds it
+    # mirrors what it is doing to watcher_state.json for -StatusOnly to show.
+    # -----------------------------------------------------------------
+    function Get-WatcherStateObject {
+        $st = $script:uploadStats
+        $speed = 0.0; $activeSent = 0.0
+        $active = foreach ($job in $script:activeUploads) {
+            if ($job.Speed -gt 0) { $speed += $job.Speed }
+            $activeSent += $job.SentBytes
+            [ordered]@{
+                name       = $job.Name
+                files      = @($job.Entries).Count
+                phase      = $job.Phase
+                sent_bytes = [long]$job.SentBytes
+                total_bytes = [long]$job.FileBytes
+                speed_bps  = [long][Math]::Max(0, $job.Speed)
+                elapsed_s  = [int]$job.Stopwatch.Elapsed.TotalSeconds
+            }
+        }
+        $left = [Math]::Max(0.0, $st.QueuedBytes - $st.DoneBytes - $activeSent)
+        $busy = $script:activeUploads.Count -gt 0 -or $script:uploadQueue.Count -gt 0
+        return [ordered]@{
+            pid            = $PID
+            started_at     = $script:watcherStartedAt.ToString("o")
+            updated_at     = [DateTime]::Now.ToString("o")
+            phase          = $script:watcherPhase
+            scan           = [ordered]@{
+                active  = $script:scanState.Active
+                checked = $script:scanState.Checked
+                new     = $script:scanState.New
+            }
+            backlog        = [ordered]@{
+                active             = $busy
+                queued_files       = $st.QueuedFiles
+                done_files         = $st.DoneFiles
+                queued_bytes       = [long]$st.QueuedBytes
+                done_bytes         = [long]($st.DoneBytes + $activeSent)
+                uploaded           = $st.Uploaded
+                already_in_library = $st.AlreadyInLibrary
+                failed             = $st.Failed
+                waiting            = $script:uploadQueue.Count
+                eta_s              = $(if ($busy -and $speed -gt 1KB -and $left -gt 0) { [int]($left / $speed) } else { $null })
+            }
+            uploads        = @($active)
+            retry_queue    = $script:retryMap.Count
+            parallel_slots = $script:UPLOAD_SLOTS
+        }
+    }
+
+    function Write-WatcherState([switch]$Force) {
+        if (-not $script:STATE_FILE -or -not $script:watcherStartedAt) { return }
+        $now = [DateTime]::UtcNow
+        if (-not $Force -and ($now - $script:lastStateWrite).TotalSeconds -lt 2) { return }
+        $script:lastStateWrite = $now
+        try {
+            $json = (Get-WatcherStateObject) | ConvertTo-Json -Depth 5 -Compress
+            $tmp = $script:STATE_FILE + ".tmp"
+            [System.IO.File]::WriteAllText($tmp, $json)
+            if ([System.IO.File]::Exists($script:STATE_FILE)) {
+                # [NullString]: a plain $null would reach .NET as "" and make Replace fail
+                [System.IO.File]::Replace($tmp, $script:STATE_FILE, [NullString]::Value)
+            } else {
+                [System.IO.File]::Move($tmp, $script:STATE_FILE)
+                Protect-FileAcl $script:STATE_FILE
+            }
+        } catch {}
+    }
+
+    function Read-WatcherState {
+        for ($i = 0; $i -lt 3; $i++) {
+            try {
+                if (-not [System.IO.File]::Exists($script:STATE_FILE)) { return $null }
+                return ([System.IO.File]::ReadAllText($script:STATE_FILE) | ConvertFrom-Json -ErrorAction Stop)
+            } catch { Start-Sleep -Milliseconds 100 }
+        }
+        return $null
+    }
+
+    function Show-LiveWatcherState {
+        $state = Read-WatcherState
+        if (-not $state) {
+            Write-Host "  Live activity        : not available (watcher started by an older version?)" -ForegroundColor DarkGray
+            return
+        }
+        $age = [int]([DateTime]::Now - [DateTime]::Parse($state.updated_at, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime()).TotalSeconds
+        $phaseText = switch ($state.phase) {
+            "scanning" { "scanning watched folders" }
+            "syncing"  { "uploading the startup backlog" }
+            "sweeping" { "running the safety sweep" }
+            "watching" { "watching for new files" }
+            default    { [string]$state.phase }
+        }
+        Write-Host "  Live activity        : $phaseText" -ForegroundColor Cyan
+        if ($age -gt 30) {
+            Write-Host "                         (last update ${age}s ago - the watcher may be busy or stuck)" -ForegroundColor DarkYellow
+        }
+        if ($state.scan.active) {
+            Write-Host "  Scan progress        : $($state.scan.checked) files checked, $($state.scan.new) new so far" -ForegroundColor Gray
+        }
+        $b = $state.backlog
+        if ($b.active) {
+            $line = "$($b.done_files) of $($b.queued_files) files, $(Format-Bytes $b.done_bytes) of $(Format-Bytes ([Math]::Max($b.done_bytes, $b.queued_bytes)))"
+            if ($null -ne $b.eta_s) { $line += ", " + (Format-RemainingTime $b.eta_s) }
+            if ($b.waiting -gt 0) { $line += ", $($b.waiting) waiting" }
+            Write-Host "  Upload progress      : $line" -ForegroundColor Gray
+            foreach ($u in @($state.uploads)) {
+                $pct = if ($u.total_bytes -gt 0) { [int](100 * $u.sent_bytes / $u.total_bytes) } else { 0 }
+                $detail = switch ($u.phase) {
+                    "checking"  { "checking library" }
+                    "finishing" { "finishing" }
+                    default     { "$pct%, $(Format-Bytes $u.sent_bytes) of $(Format-Bytes $u.total_bytes)" + $(if ($u.speed_bps -gt 1KB) { ", $(Format-Bytes $u.speed_bps)/s" } else { "" }) }
+                }
+                Write-Host "    -> $($u.name): $detail" -ForegroundColor Gray
+            }
+        }
+        if ($b.uploaded -gt 0 -or $b.already_in_library -gt 0 -or $b.failed -gt 0) {
+            Write-Host "  This run so far      : $($b.uploaded) uploaded, $($b.already_in_library) already in library, $($b.failed) failed" -ForegroundColor Gray
+        }
     }
 
     # Parses gotohp's --no-tui JSON summary into per-file results keyed by uploaded path.
@@ -2299,6 +2427,7 @@ public static class GuProcIo {
         }
 
         Show-UploadProgress
+        Write-WatcherState
         return ($script:activeUploads.Count + $script:uploadQueue.Count)
     }
 
@@ -2333,7 +2462,7 @@ public static class GuProcIo {
     #     Results stream back to the main thread, so uploads start while the scan runs.
     # -----------------------------------------------------------------
     $script:ScanWorker = {
-        param($dirQueue, $pending, $results, $dbPath, $extSet, $forceResync, $workerErrors)
+        param($dirQueue, $pending, $results, $dbPath, $extSet, $forceResync, $workerErrors, $progressMap, $workerId)
 
         $stats = [pscustomobject]@{ Media = 0; Hashed = 0; Failed = 0 }
         $conn = $null
@@ -2393,6 +2522,7 @@ public static class GuProcIo {
                             if ($path.Contains("\Modules\")) { continue }
                             if (Test-IsSymlinkOrJunction $entry) { continue }
                             $stats.Media++
+                            if (($stats.Media % 100) -eq 0) { $progressMap[$workerId] = $stats.Media }
 
                             $len = $entry.Length
                             $ticks = $entry.LastWriteTimeUtc.Ticks
@@ -2554,6 +2684,8 @@ public static class GuProcIo {
         $pending = New-Object System.Threading.CountdownEvent($roots.Count)
         $results = New-Object 'System.Collections.Concurrent.BlockingCollection[object]'
         $workerErrors = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+        $progressMap = New-Object 'System.Collections.Concurrent.ConcurrentDictionary[int,int]'
+        $script:scanState = [pscustomobject]@{ Active = $true; Checked = 0; New = 0 }
 
         $iss = [System.Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
         foreach ($fn in @("Get-FileHashSafe", "Test-IsSymlinkOrJunction")) {
@@ -2572,7 +2704,8 @@ public static class GuProcIo {
                 $ps.RunspacePool = $pool
                 $null = $ps.AddScript($workerSource).
                     AddArgument($dirQueue).AddArgument($pending).AddArgument($results).
-                    AddArgument($script:DB).AddArgument($script:EXT).AddArgument($Force).AddArgument($workerErrors)
+                    AddArgument($script:DB).AddArgument($script:EXT).AddArgument($Force).AddArgument($workerErrors).
+                    AddArgument($progressMap).AddArgument($i)
                 $workers.Add([pscustomobject]@{ PS = $ps; Handle = $ps.BeginInvoke() })
             }
 
@@ -2607,9 +2740,13 @@ public static class GuProcIo {
                     foreach ($w in $workers) { if (-not $w.Handle.IsCompleted) { $allDone = $false; break } }
                     if ($allDone -and $results.Count -eq 0) { break }
                 }
-                if ($OnIdle -and ([DateTime]::UtcNow - $lastIdle).TotalMilliseconds -ge 150) {
+                if (([DateTime]::UtcNow - $lastIdle).TotalMilliseconds -ge 150) {
                     $lastIdle = [DateTime]::UtcNow
-                    & $OnIdle
+                    $checked = 0
+                    foreach ($v in $progressMap.Values) { $checked += $v }
+                    $script:scanState.Checked = $checked
+                    $script:scanState.New = $summary.New
+                    if ($OnIdle) { & $OnIdle }
                 }
             }
         } finally {
@@ -2630,6 +2767,9 @@ public static class GuProcIo {
             }
             try { $pool.Close(); $pool.Dispose() } catch {}
             try { $pending.Dispose() } catch {}
+            $script:scanState.Active = $false
+            $script:scanState.Checked = $summary.Media
+            $script:scanState.New = $summary.New
             try { $results.Dispose() } catch {}
         }
 
@@ -2720,6 +2860,7 @@ public static class GuProcIo {
 
         if ($watcherRunning) {
             Write-Host "  Watcher Service State: RUNNING (Active in Background)" -ForegroundColor Green
+            Show-LiveWatcherState
         } else {
             Write-Host "  Watcher Service State: STOPPED (Not running)" -ForegroundColor DarkGray
         }
@@ -2829,6 +2970,10 @@ public static class GuProcIo {
         if ([System.IO.File]::Exists($qf)) { Request-Upload $qf }
     }
 
+    $script:watcherStartedAt = [DateTime]::Now
+    $script:watcherPhase = "scanning"
+    Write-WatcherState -Force
+
     $scanSummary = Invoke-MediaScan -Dirs $script:WATCH_DIRS -Force ([bool]$ForceResync) `
         -OnNewFile { param($item) Request-Upload $item.Path -PreChecked } `
         -OnIdle { $null = Update-UploadPool }
@@ -2838,6 +2983,7 @@ public static class GuProcIo {
     if ($scanSummary.New -eq 0 -and $script:uploadQueue.Count -eq 0 -and $script:activeUploads.Count -eq 0) {
         Write-Host "[Phase 1] [OK] Everything backed up - zero new files." -ForegroundColor Green
     } else {
+        $script:watcherPhase = "syncing"
         Wait-UploadPool
         Clear-ProgressOutput
         $st = $script:uploadStats
@@ -2852,6 +2998,8 @@ public static class GuProcIo {
 
     # Phase 2 - Real-time watchers
     Write-Host ""
+    $script:watcherPhase = "watching"
+    Write-WatcherState -Force
     Write-Host "[Phase 2] Real-time watcher active." -ForegroundColor Yellow
     Write-Host "  Waiting for new downloads... Press Ctrl+C to stop." -ForegroundColor DarkGray
     Write-Host ""
@@ -2993,6 +3141,7 @@ public static class GuProcIo {
         $sweepRequested = $script:watchState.SweepRequested -and ($now - $lastSweep).TotalSeconds -ge 30
         if ($sweepRequested -or ($now - $lastSweep).TotalSeconds -ge $script:SWEEP_INTERVAL_SECS) {
             $lastSweep = $now
+            $script:watcherPhase = "sweeping"
             $script:watchState.SweepRequested = $false
             try {
                 # Sweep always de-duplicates (never forced), using the same parallel scanner
@@ -3008,6 +3157,7 @@ public static class GuProcIo {
             } catch {
                 Write-Log "Sweep error - $_" "WARN"
             }
+            $script:watcherPhase = "watching"
             # Clean up memory in long-running background sessions
             [System.GC]::Collect()
         }
@@ -3045,6 +3195,10 @@ public static class GuProcIo {
     if (-not ($StatusOnly -or $ShowLogs -or $CheckRunning -or $ManageDirs -or $AddWatchDir -or $RemoveWatchDir -or $ResetWatchDirs -or $ListWatchDirs -or $EnableStartup -or $DisableStartup -or $StopWatcher -or $UpdateApp)) {
         Write-Host ""
         Write-Host "Watcher stopped. Database: $script:DB" -ForegroundColor Red
+        if ($script:watcherStartedAt -and (Get-Command -Name Write-WatcherState -ErrorAction SilentlyContinue)) {
+            $script:watcherPhase = "stopped"
+            Write-WatcherState -Force
+        }
         if (Get-Command -Name Invoke-SqliteQuery -ErrorAction SilentlyContinue) {
             Write-Log "Watcher stopped cleanly." "INFO"
         }

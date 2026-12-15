@@ -50,6 +50,7 @@ function Save-Retry([string]$path, [int]$attempts) { $script:retryMap[$path] = $
 function Remove-Retry([string]$path) { $null = $script:retryMap.Remove($path) }
 function Remove-UploadedSourceFile { }
 function Protect-FileAcl([string]$p) { }
+function Write-WatcherState([switch]$Force) { }   # covered by test_end_to_end.ps1
 
 function Reset-PoolState {
     $script:saved.Clear(); $script:permFailed.Clear(); $script:logs.Clear()

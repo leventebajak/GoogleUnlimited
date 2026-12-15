@@ -20,7 +20,8 @@ $testFiles = @(
     "test_update_and_sweep.ps1",
     "test_parallel_scan.ps1",
     "test_parallel_upload.ps1",
-    "test_stop_watcher.ps1"
+    "test_stop_watcher.ps1",
+    "test_end_to_end.ps1"
 )
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
