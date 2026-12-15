@@ -29,7 +29,10 @@ function Assert-Condition([string]$testName, [bool]$condition, [string]$detail =
 $psExe = if (Get-Command pwsh -ErrorAction SilentlyContinue) { "pwsh" } else { "powershell.exe" }
 
 # Clean up any leftover processes before starting
-$priorProcesses = Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "*WatchAndUpload.ps1*" }
+$priorProcesses = Get-CimInstance Win32_Process | Where-Object {
+    ($_.Name -eq "powershell.exe" -or $_.Name -eq "pwsh.exe") -and
+    $_.CommandLine -match '(?i)-File\s+"?[^"]*WatchAndUpload\.ps1'
+}
 foreach ($p in $priorProcesses) {
     Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
 }

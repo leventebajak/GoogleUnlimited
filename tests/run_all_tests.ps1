@@ -19,7 +19,8 @@ $testFiles = @(
     "test_onedrive_and_reparse.ps1",
     "test_update_and_sweep.ps1",
     "test_parallel_scan.ps1",
-    "test_parallel_upload.ps1"
+    "test_parallel_upload.ps1",
+    "test_stop_watcher.ps1"
 )
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path

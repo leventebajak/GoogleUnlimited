@@ -394,19 +394,53 @@ if ($StopWatcher) {
     Write-Host "Stopping Google Photos background watcher..." -ForegroundColor Cyan
     $currentPid = $PID
     $stopped = 0
-    Get-CimInstance Win32_Process | Where-Object {
+    # Snapshot once: after a watcher is killed its children still record it as ParentProcessId
+    $allProcs = @(Get-CimInstance Win32_Process)
+    # Only PowerShell processes actually running the script count as watchers; a process that merely
+    # mentions the file name (an editor, a shell command) must never be stopped, nor its children
+    $watchers = @($allProcs | Where-Object {
         $_.ProcessId -ne $currentPid -and
+        ($_.Name -eq "powershell.exe" -or $_.Name -eq "pwsh.exe") -and
         $_.CommandLine -and
-        ($_.CommandLine -like "*WatchAndUpload.ps1*")
-    } | ForEach-Object {
-        Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
-        Write-Host "[OK] Stopped watcher (PID $($_.ProcessId))" -ForegroundColor Green
+        ($_.CommandLine -match '(?i)-File\s+"?[^"]*WatchAndUpload\.ps1') -and
+        ($_.CommandLine -notmatch '(?i)\s-StopWatcher\b')
+    })
+    $watcherIds = New-Object 'System.Collections.Generic.HashSet[uint32]'
+    foreach ($w in $watchers) { $null = $watcherIds.Add([uint32]$w.ProcessId) }
+
+    # Upload processes to stop as well: a forced kill of the watcher skips its cleanup, and
+    # the parallel upload pool can have several gotohp uploads running at that moment.
+    #  - any child of a watcher being stopped
+    #  - orphaned uploads from earlier crashes: this installation's gotohp CLI running "upload"
+    $baseDir = $script:BASE.TrimEnd('\') + '\'
+    $uploads = @($allProcs | Where-Object {
+        $_.ProcessId -ne $currentPid -and -not $watcherIds.Contains([uint32]$_.ProcessId) -and (
+            $watcherIds.Contains([uint32]$_.ParentProcessId) -or (
+                $_.Name -like "gotohp-cli*.exe" -and
+                $_.ExecutablePath -and $_.ExecutablePath.StartsWith($baseDir, [System.StringComparison]::OrdinalIgnoreCase) -and
+                $_.CommandLine -and $_.CommandLine -match '\supload(\s|$)'
+            )
+        )
+    })
+
+    foreach ($w in $watchers) {
+        Stop-Process -Id $w.ProcessId -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Stopped watcher (PID $($w.ProcessId))" -ForegroundColor Green
         $stopped++
+    }
+    $uploadsStopped = 0
+    foreach ($u in $uploads) {
+        Stop-Process -Id $u.ProcessId -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Stopped upload process $($u.Name) (PID $($u.ProcessId))" -ForegroundColor Green
+        $uploadsStopped++
     }
     if ($stopped -gt 0) {
         Write-Host "All background watcher instances have been stopped." -ForegroundColor Green
     } else {
         Write-Host "No active background watcher instances found running." -ForegroundColor Yellow
+    }
+    if ($uploadsStopped -gt 0) {
+        Write-Host "$uploadsStopped running upload process(es) were stopped; those files are retried on the next start." -ForegroundColor Green
     }
     return
 }
@@ -2639,6 +2673,17 @@ CREATE TABLE IF NOT EXISTS failed_uploads (
     Write-Host "[Phase 1] Scanning for unrecorded files..." -ForegroundColor Cyan
 
     Write-Host "  Scanner threads: $($script:SCAN_THREADS) | Parallel uploads: $($script:UPLOAD_SLOTS)" -ForegroundColor DarkGray
+
+    # Remove .jpg upload copies left behind by uploads that were killed mid-way (older than 6h,
+    # so a copy in use by another running installation is never touched)
+    try {
+        $staleCutoff = [DateTime]::UtcNow.AddHours(-6)
+        foreach ($d in [System.IO.Directory]::GetDirectories([System.IO.Path]::GetTempPath(), "GoogleUnlimited_*")) {
+            if ([System.IO.Directory]::GetLastWriteTimeUtc($d) -lt $staleCutoff) {
+                try { [System.IO.Directory]::Delete($d, $true) } catch {}
+            }
+        }
+    } catch {}
 
     # Pending retry queue files go first; uploads start immediately while the scan continues
     foreach ($qf in @($script:retryMap.Keys)) {
