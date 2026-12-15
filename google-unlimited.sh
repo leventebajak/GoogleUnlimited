@@ -26,7 +26,24 @@ NC='\033[0m'
 LAST_UPLOAD_SPEED=0
 CURRENT_UPLOAD_PID=""
 CURRENT_UPLOAD_TMP=""
+CURRENT_UPLOAD_JFIF_DIR=""
 DELETE_FROM_HOST=0
+
+# Parallel upload pool: up to UPLOAD_JOBS gotohp processes at once (watch --jobs N).
+# Slots are directories under UPLOAD_SLOT_DIR, so the startup scan, the safety sweep and the
+# real-time watcher (a separate subshell) all share one limit.
+UPLOAD_JOBS="${GU_UPLOAD_JOBS:-3}"
+UPLOAD_SLOT_DIR="$SCRIPT_DIR/.upload_slots"
+UPLOAD_POOL_PIDS=()
+UPLOAD_SLOT=""
+# SQLite busy timeout, so concurrent upload jobs wait for each other's writes instead of failing
+SQLITE_BUSY_MS=15000
+# .NET ticks (100 ns units since 0001-01-01 UTC) at the Unix epoch. Windows stores
+# LastWriteTimeUtc.Ticks in uploads.last_write_ticks; we store the same value.
+TICKS_EPOCH_OFFSET=621355968000000000
+FIND_HAS_PRINTF=""
+NL=$'\n'
+US=$'\037'
 
 if [ -r "$SCRIPT_DIR/gotohp.config" ] && awk '
     /^[[:space:]]*delete_from_host[[:space:]]*:/ {
@@ -195,6 +212,63 @@ compute_content_hash() {
 
 escape_sqlite_literal() {
     printf '%s' "$1" | sed "s/'/''/g"
+}
+
+# sqlite3 on the upload DB with a busy timeout (upload jobs write concurrently)
+db_sql() {
+    sqlite3 -cmd ".timeout $SQLITE_BUSY_MS" "$DB" "$@"
+}
+
+# ---------------------------------------------------------------------
+# FILE TIMESTAMPS (shared with Windows as .NET UTC ticks)
+# ---------------------------------------------------------------------
+find_supports_printf() {
+    if [ -z "$FIND_HAS_PRINTF" ]; then
+        if find / -maxdepth 0 -printf '' >/dev/null 2>&1; then
+            FIND_HAS_PRINTF=1
+        else
+            FIND_HAS_PRINTF=0
+        fi
+    fi
+    [ "$FIND_HAS_PRINTF" -eq 1 ]
+}
+
+# "SECONDS[.FRACTION]" -> "SECONDS.FFFFFFF" (7 fractional digits = 100 ns, like NTFS)
+normalize_epoch() {
+    local s="${1%%.*}" f=""
+    case "$1" in *.*) f="${1#*.}" ;; esac
+    f="${f}0000000"
+    printf '%s.%s\n' "${s:-0}" "${f:0:7}"
+}
+
+# "SECONDS[.FRACTION]" -> .NET ticks, the format Windows writes to uploads.last_write_ticks
+epoch_to_ticks() {
+    local n s f
+    n="$(normalize_epoch "$1")"
+    s="${n%%.*}"
+    f="${n#*.}"
+    [[ "$s" =~ ^[0-9]+$ ]] || return 1
+    [[ "$f" =~ ^[0-9]{7}$ ]] || return 1
+    echo $(( s * 10000000 + 10#$f + TICKS_EPOCH_OFFSET ))
+}
+
+# Last-modified time as "SECONDS.FFFFFFF" (sub-second where the platform reports it)
+get_file_mtime_epoch() {
+    local fpath="$1" t=""
+    if find_supports_printf; then
+        t="$(find "$fpath" -maxdepth 0 -printf '%T@' 2>/dev/null)"
+    else
+        t="$(stat -f '%Fm' "$fpath" 2>/dev/null)"
+    fi
+    [ -z "$t" ] && t="$(stat -c '%Y' "$fpath" 2>/dev/null || stat -f '%m' "$fpath" 2>/dev/null)"
+    [ -z "$t" ] && return 1
+    normalize_epoch "$t"
+}
+
+get_file_ticks() {
+    local e
+    e="$(get_file_mtime_epoch "$1")" || return 1
+    epoch_to_ticks "$e"
 }
 
 get_trusted_checksum() {
@@ -370,7 +444,7 @@ init_db() {
         chmod 600 "$SCRIPT_DIR/gotohp.config" 2>/dev/null || true
     fi
 
-    sqlite3 "$DB" >/dev/null << 'EOF'
+    db_sql >/dev/null << 'EOF'
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 
@@ -398,11 +472,13 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
 EOF
 
     # Dual-boot cross-platform tracking and content hash migration (BUG-05)
-    sqlite3 "$DB" "ALTER TABLE uploads ADD COLUMN file_name TEXT;" 2>/dev/null || true
-    sqlite3 "$DB" "ALTER TABLE uploads ADD COLUMN file_size INTEGER;" 2>/dev/null || true
-    sqlite3 "$DB" "ALTER TABLE uploads ADD COLUMN content_hash TEXT;" 2>/dev/null || true
-    sqlite3 "$DB" "CREATE INDEX IF NOT EXISTS idx_uploads_file ON uploads(file_name, file_size);" 2>/dev/null || true
-    sqlite3 "$DB" "CREATE INDEX IF NOT EXISTS idx_uploads_hash ON uploads(content_hash);" 2>/dev/null || true
+    db_sql "ALTER TABLE uploads ADD COLUMN file_name TEXT;" 2>/dev/null || true
+    db_sql "ALTER TABLE uploads ADD COLUMN file_size INTEGER;" 2>/dev/null || true
+    db_sql "ALTER TABLE uploads ADD COLUMN content_hash TEXT;" 2>/dev/null || true
+    # Last-modified time at upload, as .NET UTC ticks (same column and format as Windows)
+    db_sql "ALTER TABLE uploads ADD COLUMN last_write_ticks INTEGER;" 2>/dev/null || true
+    db_sql "CREATE INDEX IF NOT EXISTS idx_uploads_file ON uploads(file_name, file_size);" 2>/dev/null || true
+    db_sql "CREATE INDEX IF NOT EXISTS idx_uploads_hash ON uploads(content_hash);" 2>/dev/null || true
 }
 
 write_log() {
@@ -414,7 +490,7 @@ write_log() {
     escaped_msg="$(escape_sqlite_literal "$msg")"
     local escaped_level
     escaped_level="$(escape_sqlite_literal "$level")"
-    sqlite3 "$DB" <<EOF 2>/dev/null || true
+    db_sql <<EOF 2>/dev/null || true
 INSERT INTO logs(level, message) VALUES ('$escaped_level', '$escaped_msg');
 EOF
     echo "[$ts][$level] $msg"
@@ -436,15 +512,24 @@ is_uploaded() {
 
     # 1. Exact path match: verify file size and hash haven't changed since previous upload
     local exact_row
-    exact_row=$(sqlite3 "$DB" <<EOF 2>/dev/null || true
-SELECT file_size || '|' || COALESCE(content_hash, '') FROM uploads WHERE path = '$escaped_path' LIMIT 1;
+    exact_row=$(db_sql <<EOF 2>/dev/null || true
+SELECT COALESCE(file_size, 0) || '|' || COALESCE(content_hash, '') || '|' || COALESCE(last_write_ticks, '') FROM uploads WHERE path = '$escaped_path' LIMIT 1;
 EOF
 )
     if [ -n "$exact_row" ]; then
         local prev_size="${exact_row%%|*}"
-        local prev_hash="${exact_row#*|}"
+        local rest="${exact_row#*|}"
+        local prev_hash="${rest%%|*}"
+        local prev_ticks="${rest#*|}"
+        [[ "$prev_size" =~ ^[0-9]+$ ]] || prev_size=0
         if [ "$prev_size" -gt 0 ] && [ "$fsize" -gt 0 ] && [ "$prev_size" -ne "$fsize" ]; then
             return 1
+        fi
+        # Same size and same last-modified time as when it was uploaded: no need to hash
+        local cur_ticks
+        cur_ticks="$(get_file_ticks "$fpath" 2>/dev/null || true)"
+        if [ -n "$prev_ticks" ] && [ "$prev_ticks" = "$cur_ticks" ]; then
+            return 0
         fi
         if [ -n "$prev_hash" ]; then
             local cur_hash
@@ -452,6 +537,11 @@ EOF
             if [ -n "$cur_hash" ] && [ "$cur_hash" != "$prev_hash" ]; then
                 return 1
             fi
+            [ -z "$cur_hash" ] && return 0
+        fi
+        # Same content: remember the timestamp so the next check skips hashing
+        if [[ "$cur_ticks" =~ ^[0-9]+$ ]]; then
+            db_sql "UPDATE uploads SET last_write_ticks = $cur_ticks WHERE path = '$escaped_path';" 2>/dev/null || true
         fi
         return 0
     fi
@@ -459,7 +549,7 @@ EOF
     # 2. Dual-boot cross-platform deduplication check with content hash verification (BUG-05)
     if [ "$fsize" -gt 0 ]; then
         local match_row
-        match_row=$(sqlite3 "$DB" <<EOF 2>/dev/null || true
+        match_row=$(db_sql <<EOF 2>/dev/null || true
 SELECT content_hash FROM uploads WHERE file_name = '$escaped_name' AND file_size = $fsize AND file_size > 0 LIMIT 1;
 EOF
 )
@@ -468,7 +558,7 @@ EOF
             current_hash="$(compute_content_hash "$fpath")"
             if [ -n "$current_hash" ]; then
                 local hash_match
-                hash_match=$(sqlite3 "$DB" <<EOF 2>/dev/null || echo 0
+                hash_match=$(db_sql <<EOF 2>/dev/null || echo 0
 SELECT COUNT(*) FROM uploads WHERE file_name = '$escaped_name' AND file_size = $fsize AND content_hash = '$current_hash';
 EOF
 )
@@ -477,12 +567,12 @@ EOF
                 fi
                 # Check for legacy entry without content_hash
                 local legacy_match
-                legacy_match=$(sqlite3 "$DB" <<EOF 2>/dev/null || echo 0
+                legacy_match=$(db_sql <<EOF 2>/dev/null || echo 0
 SELECT COUNT(*) FROM uploads WHERE file_name = '$escaped_name' AND file_size = $fsize AND (content_hash IS NULL OR content_hash = '');
 EOF
 )
                 if [ -n "$legacy_match" ] && [ "$legacy_match" -gt 0 ]; then
-                    sqlite3 "$DB" <<EOF 2>/dev/null || true
+                    db_sql <<EOF 2>/dev/null || true
 UPDATE uploads SET content_hash = '$current_hash' WHERE file_name = '$escaped_name' AND file_size = $fsize AND (content_hash IS NULL OR content_hash = '');
 EOF
                     return 0
@@ -502,6 +592,7 @@ save_upload() {
     local mkey="$2"
     local fname="${3:-$(basename "$fpath")}"
     local fsize="${4:-0}"
+    local fticks="${5:-}"
     local escaped_path
     escaped_path="$(escape_sqlite_literal "$fpath")"
     local escaped_mkey
@@ -516,9 +607,16 @@ save_upload() {
     if ! [[ "$fsize" =~ ^[0-9]+$ ]]; then
         fsize=0
     fi
+    if [ -z "$fticks" ]; then
+        fticks="$(get_file_ticks "$fpath" 2>/dev/null || true)"
+    fi
+    local ticks_sql="NULL"
+    if [[ "$fticks" =~ ^[0-9]+$ ]]; then
+        ticks_sql="$fticks"
+    fi
 
-    sqlite3 "$DB" << EOF
-INSERT OR REPLACE INTO uploads(path, media_key, file_name, file_size, content_hash) VALUES ('$escaped_path', '$escaped_mkey', '$escaped_name', $fsize, '$escaped_hash');
+    db_sql << EOF
+INSERT OR REPLACE INTO uploads(path, media_key, file_name, file_size, content_hash, last_write_ticks) VALUES ('$escaped_path', '$escaped_mkey', '$escaped_name', $fsize, '$escaped_hash', $ticks_sql);
 DELETE FROM retry_queue WHERE path = '$escaped_path';
 EOF
 }
@@ -531,7 +629,7 @@ save_retry() {
     if ! [[ "$attempts" =~ ^[0-9]+$ ]]; then
         attempts=0
     fi
-    sqlite3 "$DB" <<EOF 2>/dev/null || true
+    db_sql <<EOF 2>/dev/null || true
 INSERT OR REPLACE INTO retry_queue(path, attempts, last_attempt) VALUES ('$escaped_path', $attempts, datetime('now','localtime'));
 EOF
 }
@@ -540,14 +638,14 @@ remove_retry() {
     local fpath="$1"
     local escaped_path
     escaped_path="$(escape_sqlite_literal "$fpath")"
-    sqlite3 "$DB" <<EOF 2>/dev/null || true
+    db_sql <<EOF 2>/dev/null || true
 DELETE FROM retry_queue WHERE path = '$escaped_path';
 EOF
 }
 
 flush_retry_queue() {
     local retry_list
-    retry_list=$(sqlite3 "$DB" "SELECT path FROM retry_queue WHERE attempts < 3;" 2>/dev/null || true)
+    retry_list=$(db_sql "SELECT path FROM retry_queue WHERE attempts < 3;" 2>/dev/null || true)
     [ -z "$retry_list" ] && return
     while IFS= read -r rfile; do
         [ -z "$rfile" ] && continue
@@ -556,8 +654,8 @@ flush_retry_queue() {
             rfname="$(basename "$rfile")"
             local rsize_bytes
             rsize_bytes=$(stat -c%s "$rfile" 2>/dev/null || stat -f%z "$rfile" 2>/dev/null || echo 0)
-            if ! is_uploaded "$rfile" "$rfname" "$rsize_bytes"; then
-                invoke_upload "$rfile"
+            if ! upload_in_flight "$rfile" && ! is_uploaded "$rfile" "$rfname" "$rsize_bytes"; then
+                request_upload "$rfile"
             fi
         else
             remove_retry "$rfile"
@@ -773,9 +871,9 @@ do_status() {
     echo -e "${CYAN}==========================================================${NC}"
 
     local total_count
-    total_count=$(sqlite3 "$DB" "SELECT COUNT(*) FROM uploads;" 2>/dev/null || echo 0)
+    total_count=$(db_sql "SELECT COUNT(*) FROM uploads;" 2>/dev/null || echo 0)
     local retry_count
-    retry_count=$(sqlite3 "$DB" "SELECT COUNT(*) FROM retry_queue;" 2>/dev/null || echo 0)
+    retry_count=$(db_sql "SELECT COUNT(*) FROM retry_queue;" 2>/dev/null || echo 0)
 
     echo -e "  Total Uploaded Files : ${YELLOW}$total_count${NC}"
     if [ "$retry_count" -gt 0 ]; then
@@ -787,7 +885,7 @@ do_status() {
     echo ""
     echo -e "${CYAN}  Last 10 Uploads:${NC}"
     local last_uploads
-    last_uploads=$(sqlite3 "$DB" "SELECT uploaded_at, path FROM uploads ORDER BY uploaded_at DESC LIMIT 10;" 2>/dev/null || true)
+    last_uploads=$(db_sql "SELECT uploaded_at, path FROM uploads ORDER BY uploaded_at DESC LIMIT 10;" 2>/dev/null || true)
     if [ -n "$last_uploads" ]; then
         while IFS='|' read -r uploaded_at fpath; do
             fname="${fpath##*[/\\]}"
@@ -801,7 +899,7 @@ do_status() {
         echo ""
         echo -e "${YELLOW}  Pending Retries in Queue:${NC}"
         local retries
-        retries=$(sqlite3 "$DB" "SELECT path, attempts FROM retry_queue;" 2>/dev/null || true)
+        retries=$(db_sql "SELECT path, attempts FROM retry_queue;" 2>/dev/null || true)
         while IFS='|' read -r fpath attempts; do
             fname=$(basename "$fpath")
             echo -e "    ${YELLOW}$fname (attempt $attempts)${NC}"
@@ -824,7 +922,7 @@ do_logs() {
     echo -e "${CYAN}==========================================================${NC}"
 
     local log_rows
-    log_rows=$(sqlite3 "$DB" "SELECT timestamp, level, message FROM (SELECT id, timestamp, level, message FROM logs ORDER BY id DESC LIMIT 30) ORDER BY id ASC;" 2>/dev/null || true)
+    log_rows=$(db_sql "SELECT timestamp, level, message FROM (SELECT id, timestamp, level, message FROM logs ORDER BY id DESC LIMIT 30) ORDER BY id ASC;" 2>/dev/null || true)
 
     if [ -n "$log_rows" ]; then
         while IFS='|' read -r timestamp level message; do
@@ -1149,8 +1247,12 @@ wait_for_file_ready() {
     return 1
 }
 
+# invoke_upload PATH [prechecked]
+# "prechecked" means the batched scan already decided PATH needs uploading; only a cheap
+# "was it uploaded meanwhile?" lookup is done instead of the full is_uploaded check.
 invoke_upload() {
     local fpath="$1"
+    local prechecked="${2:-}"
     if [ -d "$fpath" ]; then
         # Subfolder added or moved into watched directory (Issue #13)
         while IFS= read -r -d '' sub_file; do
@@ -1178,8 +1280,18 @@ invoke_upload() {
     size_mb=$(awk -v b="$size_bytes" 'BEGIN { printf "%.2f", b/1048576 }')
 
     # Dual-boot cross-platform deduplication check
-    if is_uploaded "$fpath" "$fname" "$size_bytes"; then
+    if [ "$prechecked" = "prechecked" ]; then
+        if is_recorded_unchanged "$fpath" "$size_bytes"; then
+            return
+        fi
+    elif is_uploaded "$fpath" "$fname" "$size_bytes"; then
         return
+    fi
+
+    # Live progress bar only when this is the only upload drawing to the terminal
+    local live=0
+    if [ -t 1 ] && [ "${UPLOAD_SHOW_PROGRESS:-1}" -eq 1 ]; then
+        live=1
     fi
 
     echo ""
@@ -1196,7 +1308,7 @@ invoke_upload() {
         return
     elif [ $status -eq 1 ]; then
         local prev
-        prev=$(sqlite3 "$DB" <<EOF 2>/dev/null || echo 0
+        prev=$(db_sql <<EOF 2>/dev/null || echo 0
 SELECT attempts FROM retry_queue WHERE path = '$escaped_path';
 EOF
 )
@@ -1209,6 +1321,9 @@ EOF
     size_bytes=$(stat -c%s "$fpath" 2>/dev/null || stat -f%z "$fpath" 2>/dev/null || echo 0)
     local upload_signature
     upload_signature=$(stat -c '%s:%y' "$fpath" 2>/dev/null || stat -f '%z:%m' "$fpath" 2>/dev/null || echo "")
+    local upload_ticks
+    upload_ticks="$(get_file_ticks "$fpath" 2>/dev/null || true)"
+    load_upload_speed
 
     # Prepare units and baseline estimation
     local bar_width=14
@@ -1267,6 +1382,7 @@ EOF
             fi
             ;;
     esac
+    CURRENT_UPLOAD_JFIF_DIR="$jfif_tmp_dir"
 
     run_gotohp upload --no-tui "${extra_upload_args[@]+"${extra_upload_args[@]}"}" "$upload_src" > "$out_tmp" 2>&1 &
     local upload_pid=$!
@@ -1285,6 +1401,12 @@ EOF
             pkill -P "$upload_pid" 2>/dev/null || true
             kill -9 "$upload_pid" 2>/dev/null || true
             break
+        fi
+
+        # Several uploads at once: no live bar, so skip computing one
+        if [ "$live" -ne 1 ]; then
+            sleep 0.2
+            continue
         fi
 
         local ratio=0.0
@@ -1340,7 +1462,7 @@ EOF
             fi
         fi
 
-        if [ -t 1 ]; then
+        if [ "$live" -eq 1 ]; then
             printf "\r\033[2K  [%s] %s%% | %s / %s %s (%ss%s)" \
                 "$bar" "$pct" "$curr_formatted" "$total_formatted" "$unit_name" "$elapsed" "$eta_str"
         fi
@@ -1369,6 +1491,7 @@ EOF
     if [ -n "$jfif_tmp_dir" ]; then
         rm -rf "$jfif_tmp_dir" 2>/dev/null || true
     fi
+    CURRENT_UPLOAD_JFIF_DIR=""
 
     local mkey=""
     mkey="$(echo "$output" | grep -o '"mediaKey": *"[^"]*"' | head -n1 | cut -d'"' -f4 || echo "")"
@@ -1410,9 +1533,10 @@ EOF
                 if (new_spd > 209715200) new_spd = 209715200;
                 printf "%.0f", new_spd;
             }')
+            save_upload_speed
         fi
 
-        if [ -t 1 ]; then
+        if [ "$live" -eq 1 ]; then
             printf "\r\033[2K  [%s] 100.0%% [OK] Uploaded in %ss%s: %s (%s %s)\n" \
                 "$done_bar" "$duration" "$avg_speed" "$fname" "$total_formatted" "$unit_name"
         else
@@ -1432,7 +1556,7 @@ EOF
             write_log "Source changed during upload; keeping local file and queueing it again: $fname" "WARN"
             save_retry "$fpath" 0
         else
-            save_upload "$fpath" "$mkey" "$fname" "$size_bytes"
+            save_upload "$fpath" "$mkey" "$fname" "$size_bytes" "$upload_ticks"
             if [ "$DELETE_FROM_HOST" -eq 1 ] && [ -f "$fpath" ]; then
                 if rm -f -- "$fpath"; then
                     write_log "Deleted source after successful upload: $fname" "OK"
@@ -1443,14 +1567,14 @@ EOF
         fi
     else
         if [ "$timed_out" -eq 1 ]; then
-            if [ -t 1 ]; then
+            if [ "$live" -eq 1 ]; then
                 printf "\r\033[2K  [%s] TIMED OUT after %ss: %s\n" "$fail_bar" "$duration" "$fname"
             else
                 echo "  [$fail_bar] TIMED OUT after ${duration}s: $fname"
             fi
             write_log "TIMEOUT | Upload exceeded ${timeout_seconds}s threshold: $fname" "ERROR"
         else
-            if [ -t 1 ]; then
+            if [ "$live" -eq 1 ]; then
                 printf "\r\033[2K  [%s] FAILED in %ss: %s\n" "$fail_bar" "$duration" "$fname"
             else
                 echo "  [$fail_bar] FAILED in ${duration}s: $fname"
@@ -1461,7 +1585,7 @@ EOF
         [ -n "$err_msg" ] && err_suffix=" ($err_msg)"
 
         local attempts
-        attempts=$(sqlite3 "$DB" <<EOF 2>/dev/null || echo 0
+        attempts=$(db_sql <<EOF 2>/dev/null || echo 0
 SELECT attempts FROM retry_queue WHERE path = '$escaped_path';
 EOF
 )
@@ -1475,6 +1599,408 @@ EOF
             save_retry "$fpath" "$attempts"
         fi
     fi
+}
+
+# ---------------------------------------------------------------------
+# PARALLEL UPLOAD POOL
+#   Each upload runs invoke_upload in a background subshell holding one of UPLOAD_JOBS
+#   slots. A slot is a directory (mkdir is atomic) holding the job's pid and path, so
+#   the limit and the "already uploading" check also cover the watcher subshell.
+# ---------------------------------------------------------------------
+# Kill a process and all its descendants (pool job -> run_gotohp -> gotohp)
+kill_tree() {
+    local pid="$1" sig="${2:-TERM}" child
+    [ -n "$pid" ] || return 0
+    for child in $(pgrep -P "$pid" 2>/dev/null); do
+        kill_tree "$child" "$sig"
+    done
+    kill -"$sig" "$pid" 2>/dev/null || true
+}
+
+load_upload_speed() {
+    local s=""
+    if [ -r "$UPLOAD_SLOT_DIR/speed" ]; then
+        IFS= read -r s < "$UPLOAD_SLOT_DIR/speed" || true
+    fi
+    if [[ "$s" =~ ^[0-9]+$ ]]; then
+        LAST_UPLOAD_SPEED="$s"
+    fi
+}
+
+save_upload_speed() {
+    mkdir -p "$UPLOAD_SLOT_DIR" 2>/dev/null || true
+    printf '%s\n' "${LAST_UPLOAD_SPEED:-0}" > "$UPLOAD_SLOT_DIR/speed" 2>/dev/null || true
+}
+
+# Free slots whose job died without cleaning up. With "all", slots that never got a pid
+# are freed too (only safe at startup, before this instance starts any job).
+upload_slots_reclaim() {
+    local mode="${1:-}" d pid
+    for d in "$UPLOAD_SLOT_DIR"/*; do
+        [ -d "$d" ] || continue
+        pid=""
+        if [ -r "$d/pid" ]; then
+            IFS= read -r pid < "$d/pid" || true
+        fi
+        if [ -z "$pid" ]; then
+            [ "$mode" = "all" ] && rm -rf "$d" 2>/dev/null
+        elif ! kill -0 "$pid" 2>/dev/null; then
+            rm -rf "$d" 2>/dev/null
+        fi
+    done
+    return 0
+}
+
+# Is PATH being uploaded by any job right now?
+upload_in_flight() {
+    local fpath="$1" f p
+    for f in "$UPLOAD_SLOT_DIR"/*/path; do
+        [ -f "$f" ] || continue
+        p=""
+        IFS= read -r -d '' p < "$f" || true
+        [ "$p" = "$fpath" ] && return 0
+    done
+    return 1
+}
+
+upload_pool_reap() {
+    local alive=() p
+    for p in "${UPLOAD_POOL_PIDS[@]+"${UPLOAD_POOL_PIDS[@]}"}"; do
+        if kill -0 "$p" 2>/dev/null; then
+            alive+=("$p")
+        else
+            wait "$p" 2>/dev/null || true
+        fi
+    done
+    UPLOAD_POOL_PIDS=("${alive[@]+"${alive[@]}"}")
+}
+
+# Block until a slot is free, then claim it for PATH (sets UPLOAD_SLOT)
+upload_slot_acquire() {
+    local fpath="$1" i tries=0
+    mkdir -p "$UPLOAD_SLOT_DIR" 2>/dev/null || true
+    while true; do
+        for ((i = 1; i <= UPLOAD_JOBS; i++)); do
+            if mkdir "$UPLOAD_SLOT_DIR/$i" 2>/dev/null; then
+                printf '%s' "$fpath" > "$UPLOAD_SLOT_DIR/$i/path"
+                UPLOAD_SLOT="$i"
+                return 0
+            fi
+        done
+        upload_pool_reap
+        tries=$((tries + 1))
+        if [ $((tries % 25)) -eq 0 ]; then
+            upload_slots_reclaim
+        fi
+        sleep 0.2
+    done
+}
+
+# Cheap filters before taking a slot (same rules as invoke_upload)
+is_upload_candidate() {
+    local fpath="$1"
+    [ -L "$fpath" ] && return 1
+    [ -f "$fpath" ] || return 1
+    case "$fpath" in
+        */Modules/*) return 1 ;;
+        *.db|*.db-wal|*.db-shm|*.config|*.tmp|*.crdownload|*.part) return 1 ;;
+    esac
+    is_media_file "$fpath"
+}
+
+# For scan results that were decided before the upload started: was PATH uploaded since,
+# with this size and last-modified time?
+is_recorded_unchanged() {
+    local fpath="$1" fsize="${2:-0}" ticks escaped_path count
+    ticks="$(get_file_ticks "$fpath" 2>/dev/null || true)"
+    [[ "$ticks" =~ ^[0-9]+$ ]] || return 1
+    [[ "$fsize" =~ ^[0-9]+$ ]] || return 1
+    escaped_path="$(escape_sqlite_literal "$fpath")"
+    count="$(db_sql "SELECT COUNT(*) FROM uploads WHERE path = '$escaped_path' AND file_size = $fsize AND last_write_ticks = $ticks;" 2>/dev/null || echo 0)"
+    [ "${count:-0}" -gt 0 ] 2>/dev/null
+}
+
+# Queue PATH (file or folder) for upload; returns as soon as a slot runs it.
+# Pass "prechecked" when the batched scan already decided the file needs uploading.
+request_upload() {
+    local fpath="$1" prechecked="${2:-}"
+    if [ -d "$fpath" ] && [ ! -L "$fpath" ]; then
+        # Subfolder added or moved into watched directory (Issue #13)
+        local sub_file
+        while IFS= read -r -d '' sub_file; do
+            request_upload "$sub_file"
+        done < <(find "$fpath" -type f -print0 2>/dev/null)
+        return 0
+    fi
+    is_upload_candidate "$fpath" || return 0
+    upload_in_flight "$fpath" && return 0
+
+    upload_slot_acquire "$fpath"
+    local slot="$UPLOAD_SLOT_DIR/$UPLOAD_SLOT"
+    local show_progress=0
+    [ "$UPLOAD_JOBS" -le 1 ] && show_progress=1
+    (
+        trap 'rm -rf "$slot" 2>/dev/null' EXIT
+        trap 'kill_tree "$CURRENT_UPLOAD_PID" KILL; rm -f "$CURRENT_UPLOAD_TMP" 2>/dev/null; [ -n "$CURRENT_UPLOAD_JFIF_DIR" ] && rm -rf "$CURRENT_UPLOAD_JFIF_DIR" 2>/dev/null; exit 143' TERM INT HUP
+        if [ -n "${BASHPID:-}" ]; then
+            echo "$BASHPID" > "$slot/pid"
+        else
+            sh -c 'echo "$PPID"' > "$slot/pid"
+        fi
+        UPLOAD_SHOW_PROGRESS="$show_progress"
+        invoke_upload "$fpath" "$prechecked"
+    ) < /dev/null &
+    UPLOAD_POOL_PIDS+=("$!")
+}
+
+# Wait until every upload started by this process has finished
+upload_pool_wait() {
+    upload_pool_reap
+    while [ "${#UPLOAD_POOL_PIDS[@]}" -gt 0 ]; do
+        sleep 0.2
+        upload_pool_reap
+    done
+}
+
+# Stop every running upload job (this process's and the watcher subshell's)
+upload_pool_stop() {
+    local p d pid
+    for p in "${UPLOAD_POOL_PIDS[@]+"${UPLOAD_POOL_PIDS[@]}"}"; do
+        kill_tree "$p" TERM
+    done
+    for d in "$UPLOAD_SLOT_DIR"/*; do
+        [ -r "$d/pid" ] || continue
+        pid=""
+        IFS= read -r pid < "$d/pid" || true
+        [ -n "$pid" ] && kill_tree "$pid" TERM
+    done
+    UPLOAD_POOL_PIDS=()
+}
+
+# ---------------------------------------------------------------------
+# BATCHED MEDIA SCAN (startup sync + safety sweep)
+#   1. One find lists size + mtime of every file; one sqlite3 call dumps the upload
+#      history; awk joins them. Files whose path, size and timestamp match their record
+#      are skipped without hashing.
+#   2. Files that need a content check are hashed in parallel (xargs -P).
+#   3. Timestamp backfills and dual-boot records are written in one transaction.
+#   New files go to the upload pool as soon as they are known, while hashing still runs.
+# ---------------------------------------------------------------------
+detect_scan_jobs() {
+    local n
+    n="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+    [[ "$n" =~ ^[0-9]+$ ]] || n=4
+    [ "$n" -lt 2 ] && n=2
+    [ "$n" -gt 8 ] && n=8
+    echo "$n"
+}
+
+# "SIZE<TAB>MTIME<TAB>PATH" per regular file (names containing a newline are left out)
+list_files_with_stat() {
+    if find_supports_printf; then
+        find "$@" -type f ! -name "*${NL}*" -printf '%s\t%T@\t%p\n' 2>/dev/null
+    else
+        find "$@" -type f ! -name "*${NL}*" -print0 2>/dev/null | xargs -0 stat -f '%z%t%Fm%t%N' 2>/dev/null
+    fi
+}
+
+# Hash every path in LIST (one per line) in parallel; writes "HASH<US>PATH" lines to OUT
+# (HASH is empty when the file could not be read).
+hash_files_parallel() {
+    local list="$1" out="$2" jobs="${3:-2}"
+    : > "$out"
+    [ -s "$list" ] || return 0
+    local hash_cmd="sha256sum"
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        command -v shasum >/dev/null 2>&1 || return 1
+        hash_cmd="shasum -a 256"
+    fi
+    local count per
+    count="$(wc -l < "$list" | tr -d ' ')"
+    per=$(( (count + jobs - 1) / jobs ))
+    [ "$per" -lt 1 ] && per=1
+    [ "$per" -gt 64 ] && per=64
+    tr '\n' '\0' < "$list" | GU_HASH_CMD="$hash_cmd" xargs -0 -n "$per" -P "$jobs" sh -c '
+        for f do
+            h=$($GU_HASH_CMD < "$f" 2>/dev/null) || h=""
+            printf "%s\037%s\n" "${h%% *}" "$f"
+        done' sh 2>/dev/null | cat > "$out"
+}
+
+# Hand each path in FILE to the upload pool (time spent waiting for a free slot is
+# added to SCAN_WAIT_SECONDS so the scan's own duration can be reported)
+scan_dispatch_new() {
+    local mode="$1" list="$2" f t0
+    [ -s "$list" ] || return 0
+    t0=$(date +%s)
+    while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        SCAN_NEW=$((SCAN_NEW + 1))
+        if [ "$mode" = "sweep" ]; then
+            write_log "Sweep caught missed file: $(basename "$f")" "WARN"
+        fi
+        request_upload "$f" prechecked
+    done < "$list"
+    SCAN_WAIT_SECONDS=$(( SCAN_WAIT_SECONDS + $(date +%s) - t0 ))
+}
+
+# run_media_scan startup|sweep DIR...
+# Sets SCAN_MEDIA, SCAN_HASHED, SCAN_NEW and SCAN_SECONDS (excluding time spent waiting
+# for upload slots).
+run_media_scan() {
+    local mode="$1"
+    shift
+    SCAN_MEDIA=0
+    SCAN_HASHED=0
+    SCAN_NEW=0
+    SCAN_SECONDS=0
+    SCAN_WAIT_SECONDS=0
+    [ $# -gt 0 ] || return 0
+    local start_ts
+    start_ts=$(date +%s)
+    local work
+    work="$(mktemp -d "${TMPDIR:-/tmp}/gotohp_scan_XXXXXX")" || return 1
+
+    list_files_with_stat "$@" > "$work/files"
+    # Upload history: path, size, hash, timestamp as SECONDS.FFFFFFF, file name
+    sqlite3 -cmd ".timeout $SQLITE_BUSY_MS" -separator "$US" "$DB" "
+SELECT path, COALESCE(file_size, 0), COALESCE(content_hash, ''),
+       CASE WHEN last_write_ticks IS NULL OR last_write_ticks < $TICKS_EPOCH_OFFSET THEN ''
+            ELSE printf('%d.%07d', (last_write_ticks - $TICKS_EPOCH_OFFSET) / 10000000,
+                                   (last_write_ticks - $TICKS_EPOCH_OFFSET) % 10000000) END,
+       COALESCE(file_name, '')
+FROM uploads
+WHERE instr(path, char(10)) = 0 AND instr(COALESCE(file_name, ''), char(10)) = 0;" > "$work/db" 2>/dev/null || : > "$work/db"
+
+    # Classify: new -> upload, touch -> same content (record timestamp), check -> hash first
+    : > "$work/new"; : > "$work/touch"; : > "$work/check"; : > "$work/hashlist"
+    SCAN_MEDIA="$(awk -v extre="$MEDIA_EXT_REGEX" -v dbf="$work/db" -v newf="$work/new" -v touchf="$work/touch" \
+        -v checkf="$work/check" -v hashf="$work/hashlist" '
+        BEGIN { FS = "\037"; US = "\037"; media = 0 }
+        FILENAME == dbf {
+            p = $1
+            indb[p] = 1; dsize[p] = $2 + 0; dhash[p] = $3; dtick[p] = $4
+            if ($5 != "" && $2 + 0 > 0) {
+                k = $5 SUBSEP ($2 + 0)
+                nameany[k] = 1
+                if ($3 == "") namelegacy[k] = 1
+                else if (index(" " namehashes[k] " ", " " $3 " ") == 0) namehashes[k] = namehashes[k] " " $3
+            }
+            next
+        }
+        {
+            i = index($0, "\t"); if (i == 0) next
+            size = substr($0, 1, i - 1); rest = substr($0, i + 1)
+            j = index(rest, "\t"); if (j == 0) next
+            mt = substr(rest, 1, j - 1); path = substr(rest, j + 1)
+            if (size !~ /^[0-9]+$/ || substr(path, 1, 1) != "/") next
+            if (path in seen) next
+            seen[path] = 1
+            if (index(path, "/Modules/") > 0) next
+            name = path; sub(/.*\//, "", name)
+            dot = 0
+            for (c = length(name); c > 0; c--) if (substr(name, c, 1) == ".") { dot = c; break }
+            if (dot == 0) next
+            if (tolower(substr(name, dot + 1)) !~ extre) next
+            media++
+            s = mt; f = ""
+            d = index(mt, "."); if (d > 0) { s = substr(mt, 1, d - 1); f = substr(mt, d + 1) }
+            mtn = s "." substr(f "0000000", 1, 7)
+            size += 0
+            if (path in indb) {
+                if (dsize[path] > 0 && size > 0 && dsize[path] != size) { print path > newf; next }
+                if (dtick[path] != "" && dtick[path] == mtn) next
+                if (dhash[path] == "") { print path US mtn > touchf; next }
+                print "P" US path US size US mtn US dhash[path] > checkf
+                print path > hashf
+                next
+            }
+            k = name SUBSEP size
+            if (size > 0 && (k in nameany)) {
+                print "D" US path US size US mtn US name US namehashes[k] US ((k in namelegacy) ? 1 : 0) > checkf
+                print path > hashf
+                next
+            }
+            print path > newf
+        }
+        END { print media }
+    ' "$work/db" "$work/files")"
+    [[ "$SCAN_MEDIA" =~ ^[0-9]+$ ]] || SCAN_MEDIA=0
+    SCAN_HASHED="$(wc -l < "$work/hashlist" | tr -d ' ')"
+
+    # Hash in the background while new files start uploading
+    local jobs
+    jobs="$(detect_scan_jobs)"
+    hash_files_parallel "$work/hashlist" "$work/hashes" "$jobs" &
+    local hash_pid=$!
+    scan_dispatch_new "$mode" "$work/new"
+    wait "$hash_pid" 2>/dev/null || true
+    [ -f "$work/hashes" ] || : > "$work/hashes"
+
+    : > "$work/new2"; : > "$work/dual"
+    awk -v hashesf="$work/hashes" -v newf="$work/new2" -v touchf="$work/touch" -v dualf="$work/dual" '
+        BEGIN { FS = "\037"; US = "\037" }
+        FILENAME == hashesf { hash[$2] = $1; next }
+        {
+            path = $2
+            cur = (path in hash) ? hash[path] : ""
+            if (cur == "") next   # unreadable right now: leave it for the next scan
+            if ($1 == "P") {
+                if (cur != $5) print path > newf
+                else print path US $4 >> touchf
+            } else if (index(" " $6 " ", " " cur " ") > 0) {
+                print path US $5 US $3 US $4 US cur US 0 > dualf
+            } else if ($7 == 1) {
+                print path US $5 US $3 US $4 US cur US 1 > dualf
+            } else {
+                print path > newf
+            }
+        }
+    ' "$work/hashes" "$work/check"
+
+    # Record timestamps and dual-boot matches in one transaction
+    if [ -s "$work/touch" ] || [ -s "$work/dual" ]; then
+        awk -v sq="'" -v off="$TICKS_EPOCH_OFFSET" -v touchf="$work/touch" '
+            function q(s) { gsub(sq, sq sq, s); return sq s sq }
+            function ticks(m,   d, s, f) {
+                d = index(m, "."); s = substr(m, 1, d - 1); f = substr(m, d + 1)
+                if (s !~ /^[0-9]+$/ || f !~ /^[0-9]+$/) return "NULL"
+                sub(/^0+/, "", f); if (f == "") f = "0"
+                return "(" off " + " s " * 10000000 + " f ")"
+            }
+            BEGIN { FS = "\037"; print "BEGIN IMMEDIATE;" }
+            FILENAME == touchf {
+                print "UPDATE uploads SET last_write_ticks = " ticks($2) " WHERE path = " q($1) ";"
+                next
+            }
+            {
+                if ($6 == 1)
+                    print "UPDATE uploads SET content_hash = " q($5) " WHERE file_name = " q($2) " AND file_size = " ($3 + 0) " AND (content_hash IS NULL OR content_hash = " q("") ");"
+                print "INSERT OR REPLACE INTO uploads(path, media_key, file_name, file_size, content_hash, last_write_ticks) VALUES (" q($1) ", " q("DUAL_BOOT_SYNC") ", " q($2) ", " ($3 + 0) ", " q($5) ", " ticks($4) ");"
+            }
+            END { print "COMMIT;" }
+        ' "$work/touch" "$work/dual" > "$work/apply.sql"
+        if ! db_sql < "$work/apply.sql" >/dev/null 2>&1; then
+            write_log "Could not record file timestamps (next scan will re-verify by hash)." "WARN"
+        fi
+    fi
+
+    scan_dispatch_new "$mode" "$work/new2"
+
+    # Rare: names containing a newline can't go through the line-based batch; check them one by one
+    local odd
+    while IFS= read -r -d '' odd; do
+        is_media_file "$odd" || continue
+        SCAN_MEDIA=$((SCAN_MEDIA + 1))
+        if ! is_uploaded "$odd" "$(basename "$odd")" "$(stat -c%s "$odd" 2>/dev/null || stat -f%z "$odd" 2>/dev/null || echo 0)"; then
+            SCAN_NEW=$((SCAN_NEW + 1))
+            request_upload "$odd"
+        fi
+    done < <(find "$@" -type f -name "*${NL}*" -print0 2>/dev/null)
+
+    rm -rf "$work" 2>/dev/null || true
+    SCAN_SECONDS=$(( $(date +%s) - start_ts - SCAN_WAIT_SECONDS ))
+    [ "$SCAN_SECONDS" -lt 0 ] && SCAN_SECONDS=0
 }
 
 # shellcheck disable=SC2120
@@ -1542,6 +2068,15 @@ do_watch() {
             --album=*)
                 ALBUM_NAME="${1#--album=}"
                 ;;
+            --jobs|-j)
+                shift
+                if [ $# -gt 0 ]; then
+                    UPLOAD_JOBS="$1"
+                fi
+                ;;
+            --jobs=*)
+                UPLOAD_JOBS="${1#--jobs=}"
+                ;;
             *)
                 if [ -d "$1" ]; then
                     watch_dirs+=("$(cd "$1" && pwd)")
@@ -1598,71 +2133,29 @@ do_watch() {
     for d in "${watch_dirs[@]+"${watch_dirs[@]}"}"; do
         echo "    -> $d"
     done
+    if ! [[ "$UPLOAD_JOBS" =~ ^[0-9]+$ ]] || [ "$UPLOAD_JOBS" -lt 1 ]; then
+        echo -e "${YELLOW}  [WARN] Invalid --jobs value '$UPLOAD_JOBS', using 3.${NC}"
+        UPLOAD_JOBS=3
+    fi
+    [ "$UPLOAD_JOBS" -gt 16 ] && UPLOAD_JOBS=16
+    echo "  Parallel uploads: $UPLOAD_JOBS"
     echo -e "${CYAN}==========================================================${NC}"
 
     # Give users a moment to review the startup summary before backup begins.
     sleep 3
 
-    # Phase 1: Startup Scan
-    echo -e "${CYAN}[Phase 1] Scanning for unrecorded files...${NC}"
-    local file_count=0
-    while IFS= read -r -d '' file; do
-        if is_media_file "$file"; then
-            local fname
-            fname="$(basename "$file")"
-            local size_bytes
-            size_bytes=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0)
-            if ! is_uploaded "$file" "$fname" "$size_bytes"; then
-                file_count=$((file_count + 1))
-                invoke_upload "$file"
-            fi
-        fi
-    done < <(find "${watch_dirs[@]+"${watch_dirs[@]}"}" -type f -print0 2>/dev/null)
-
-    # Flush any pending files from retry queue
-    flush_retry_queue
-
-    if [ "$file_count" -eq 0 ]; then
-        echo -e "${GREEN}[Phase 1] [OK] Everything backed up - zero new files.${NC}"
-    else
-        echo -e "${GREEN}[Phase 1] [OK] Startup sync complete ($file_count file(s)).${NC}"
-    fi
-
-    # Phase 2: Real-time Watcher
-    echo "$$" > "$PID_FILE"
     local watcher_pid=""
-    if [ "$OS" = "Darwin" ]; then
-        echo ""
-        echo -e "${YELLOW}[Phase 2] Real-time watcher active (fswatch).${NC}"
-        echo "  Waiting for new media... Press Ctrl+C to stop."
-
-        fswatch -r -e "/\\." "${watch_dirs[@]+"${watch_dirs[@]}"}" 2>/dev/null | while IFS= read -r new_path; do
-            invoke_upload "$new_path"
-        done &
-        watcher_pid=$!
-    else
-        echo ""
-        echo -e "${YELLOW}[Phase 2] Real-time watcher active (inotifywait).${NC}"
-        echo "  Waiting for new media... Press Ctrl+C to stop."
-
-        inotifywait -m -r -e close_write,moved_to,create --format '%w%f' "${watch_dirs[@]+"${watch_dirs[@]}"}" 2>/dev/null | while IFS= read -r new_path; do
-            invoke_upload "$new_path"
-        done &
-        watcher_pid=$!
-    fi
-
     cleanup() {
         trap - SIGINT SIGTERM EXIT
         echo ""
         echo "Stopping watcher..."
         rm -f "$PID_FILE" 2>/dev/null || true
         if [ -n "${watcher_pid:-}" ]; then
-            pkill -P "$watcher_pid" 2>/dev/null || true
-            kill "$watcher_pid" 2>/dev/null || true
+            kill_tree "$watcher_pid" TERM
         fi
+        upload_pool_stop
         if [ -n "${CURRENT_UPLOAD_PID:-}" ]; then
-            pkill -P "$CURRENT_UPLOAD_PID" 2>/dev/null || true
-            kill -9 "$CURRENT_UPLOAD_PID" 2>/dev/null || true
+            kill_tree "$CURRENT_UPLOAD_PID" KILL
         fi
         if [ -n "${CURRENT_UPLOAD_TMP:-}" ] && [ -f "$CURRENT_UPLOAD_TMP" ]; then
             rm -f "$CURRENT_UPLOAD_TMP" 2>/dev/null || true
@@ -1676,10 +2169,55 @@ do_watch() {
     }
     trap cleanup SIGINT SIGTERM EXIT
 
-    # Phase 2: periodic retry queue processor (every 30s) and safety sweep (every 15m / 900s)
-    local last_sweep=0
+    # Slots left behind by a previous run that was killed
+    upload_slots_reclaim all
+    find_supports_printf || true
+
+    # Phase 1: Startup Scan
+    echo -e "${CYAN}[Phase 1] Scanning for unrecorded files...${NC}"
+    run_media_scan startup "${watch_dirs[@]+"${watch_dirs[@]}"}"
+    local file_count="$SCAN_NEW"
+    echo -e "${GRAY}[Phase 1] Checked $SCAN_MEDIA media file(s) in ${SCAN_SECONDS}s ($SCAN_HASHED hashed, $file_count new).${NC}"
+
+    # Flush any pending files from retry queue
+    flush_retry_queue
+    upload_pool_wait
+
+    if [ "$file_count" -eq 0 ]; then
+        echo -e "${GREEN}[Phase 1] [OK] Everything backed up - zero new files.${NC}"
+    else
+        echo -e "${GREEN}[Phase 1] [OK] Startup sync complete ($file_count file(s)).${NC}"
+    fi
+
+    # Phase 2: Real-time Watcher
+    echo "$$" > "$PID_FILE"
+    if [ "$OS" = "Darwin" ]; then
+        echo ""
+        echo -e "${YELLOW}[Phase 2] Real-time watcher active (fswatch).${NC}"
+        echo "  Waiting for new media... Press Ctrl+C to stop."
+
+        fswatch -r -e "/\\." "${watch_dirs[@]+"${watch_dirs[@]}"}" 2>/dev/null | while IFS= read -r new_path; do
+            request_upload "$new_path"
+        done &
+        watcher_pid=$!
+    else
+        echo ""
+        echo -e "${YELLOW}[Phase 2] Real-time watcher active (inotifywait).${NC}"
+        echo "  Waiting for new media... Press Ctrl+C to stop."
+
+        inotifywait -m -r -e close_write,moved_to,create --format '%w%f' "${watch_dirs[@]+"${watch_dirs[@]}"}" 2>/dev/null | while IFS= read -r new_path; do
+            request_upload "$new_path"
+        done &
+        watcher_pid=$!
+    fi
+
+    # Phase 2: periodic retry queue processor (every 30s) and safety sweep (every 15m / 900s).
+    # The startup scan just ran, so the first sweep is due 15 minutes from now.
+    local last_sweep
+    last_sweep=$(date +%s)
     while kill -0 "$watcher_pid" 2>/dev/null; do
         sleep 30
+        upload_pool_reap
         local now
         now=$(date +%s)
 
@@ -1689,18 +2227,7 @@ do_watch() {
         # Safety sweep for missed files every 900s (15 minutes)
         if [ $((now - last_sweep)) -ge 900 ]; then
             last_sweep=$now
-            while IFS= read -r -d '' file; do
-                if is_media_file "$file"; then
-                    local fname
-                    fname="$(basename "$file")"
-                    local size_bytes
-                    size_bytes=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file" 2>/dev/null || echo 0)
-                    if ! is_uploaded "$file" "$fname" "$size_bytes"; then
-                        write_log "Sweep caught missed file: $fname" "WARN"
-                        invoke_upload "$file"
-                    fi
-                fi
-            done < <(find "${watch_dirs[@]+"${watch_dirs[@]}"}" -type f -print0 2>/dev/null)
+            run_media_scan sweep "${watch_dirs[@]+"${watch_dirs[@]}"}"
         fi
     done
 }
@@ -1898,6 +2425,8 @@ show_help() {
     echo ""
     echo "Commands:"
     echo "  watch             Start live real-time sync watcher (default)"
+    echo "                      --jobs N     parallel uploads (default 3, max 16)"
+    echo "                      --album NAME add uploads to an album"
     echo "  status            Check upload count and pending retries"
     echo "  logs              View last 30 sync activity log entries"
     echo "  setup             Install dependencies (fswatch/inotify-tools, sqlite3)"
