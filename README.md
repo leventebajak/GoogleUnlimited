@@ -314,7 +314,20 @@ You can execute any command directly from the shell:
 
 - **Timestamp skip:** each upload records the file's last-modified time in `gphotos.db` (`uploads.last_write_ticks`, the same UTC-ticks format Windows uses, so dual-boot sharing keeps working). On startup and on the 15-minute safety sweep, files whose path, size and timestamp match the record are skipped without hashing. A file with no recorded timestamp is hashed once. If the hash matches, its timestamp is saved, so the next scan skips it.
 - **Batched checks:** the scan lists all files with one `find`, reads the upload history with one `sqlite3` call and hashes only the files that still need a check, in parallel across CPU cores.
-- **Parallel uploads:** up to 3 uploads run at once, and they start while the scan is still running. Change this with `./google-unlimited.sh watch --jobs N` (1–16). With `--jobs 1`, uploads run one at a time and the live progress bar is shown.
+- **Parallel uploads:** up to 3 uploads run at once, and they start while the scan is still running. Change this with `./google-unlimited.sh watch --jobs N` (1–16).
+
+#### Upload behaviour (macOS & Linux)
+
+The Unix watcher works like the Windows one:
+- **Real progress (Linux):** progress comes from how much of each file gotohp has read (`/proc/<pid>/io`). gotohp reads a file once to check it against your library, then again while sending it, so each upload shows "checking library", then the bytes sent, then "finishing". Photos Google already has are read only once and reported as "already in your library". macOS has no cheap per-process read counter, so progress there is an estimate.
+- **Live panel:** in a terminal, a panel redrawn in place shows the backlog (files, size, time left, files waiting) and one bar per running upload; during the startup scan it shows how many files were checked. When the output is not a terminal (systemd, launchd, a log file), a plain progress line is printed every 15 seconds instead.
+- **Summary:** the startup sync ends with "N uploaded (size), M already in your library, K failed, S skipped".
+- **`status` while running:** the watcher rewrites `watcher_state.json` every 2 seconds. `status` shows the current phase, scan progress, running uploads with speed, the backlog with time left and this run's totals, and warns if the file has not been updated for 30 seconds.
+- **Batches:** when many files are waiting, small files go up to 20 per gotohp process (with `--threads 1`). Files of 50 MB and up always go alone.
+- **Files still being written** do not hold up other uploads. They are checked again every 2 seconds, for up to 90 seconds, before going to the retry queue.
+- **Permanent failures:** a file that fails 3 times, or that gotohp refuses, is listed under "Failed (not retried)" in `status` and skipped until it changes.
+- **`stop`** also ends gotohp uploads started by the watcher, and any leftover `upload` runs of this installation's gotohp binary.
+- **`update`** only fast-forwards a git checkout and stops if you have local edits; it never stashes or rebases. Without git, it installs one exact commit, checks every downloaded script (`bash -n` for the shell script) before replacing anything, swaps them in together with a rollback, and asks for confirmation in a terminal.
 
 ---
 
@@ -477,7 +490,7 @@ CREATE TABLE uploads (
     last_write_ticks INTEGER
 );
 
--- Files that failed 3 times or that gotohp refused (Windows script only);
+-- Files that failed 3 times or that gotohp refused (both scripts);
 -- skipped until the file's size or timestamp changes
 CREATE TABLE failed_uploads (
     path             TEXT PRIMARY KEY,

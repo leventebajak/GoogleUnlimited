@@ -97,6 +97,8 @@ jobs:
           ./tests/test_creds.sh
           ./tests/test_dedup.sh
           ./tests/test_parallel_scan.sh
+          ./tests/test_upload_pool.sh
+          ./tests/test_updater.sh
           ./tests/test_permissions.sh
           ./tests/test_watch_paths.sh
 

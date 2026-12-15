@@ -5,7 +5,7 @@
 #   - unchanged files (path + size + timestamp) are skipped without hashing
 #   - missing timestamps are backfilled after one hash, in one transaction
 #   - dedup rules: path match, size change, name+size+hash dual-boot match
-#   - up to UPLOAD_JOBS uploads run at once; one path is never uploaded twice at once
+#   - permanently failed files are skipped until they change
 # =====================================================================
 set -uo pipefail
 
@@ -21,7 +21,6 @@ cleanup_test() {
 trap cleanup_test EXIT
 
 DB="$TEMP_DIR/gphotos.db"
-UPLOAD_SLOT_DIR="$TEMP_DIR/slots"
 init_db >/dev/null 2>&1
 # Silence DB-backed logging output from the code under test
 write_log() { :; }
@@ -106,49 +105,7 @@ assert_equal "...and backfills last_write_ticks" "$(ticks_of "$BACK")" "$(get_fi
 
 # ---------------------------------------------------------------------
 echo ""
-echo "--- 3. Upload pool ---"
-UPLOAD_JOBS=3
-POOL_LOG="$TEMP_DIR/pool.log"
-: > "$POOL_LOG"
-invoke_upload() {
-    local active
-    active="$(find "$UPLOAD_SLOT_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
-    printf '%s %s %s\n' "$active" "$2" "$1" >> "$POOL_LOG"
-    sleep 1
-}
-for i in 1 2 3 4 5 6 7; do
-    make_file "$TEMP_DIR/pool/img$i.jpg" 50 "$i"
-done
-pool_start=$(date +%s)
-for i in 1 2 3 4 5 6 7; do
-    request_upload "$TEMP_DIR/pool/img$i.jpg"
-done
-# (section 4 later replaces request_upload with a recording stub; these calls use the real one)
-# shellcheck disable=SC2218
-request_upload "$TEMP_DIR/pool/img7.jpg"   # still running: must not start twice
-# shellcheck disable=SC2218
-request_upload "$TEMP_DIR/pool/notes.txt"  # not media: ignored
-upload_pool_wait
-pool_secs=$(( $(date +%s) - pool_start ))
-max_active="$(awk 'BEGIN { m = 0 } $1 > m { m = $1 } END { print m }' "$POOL_LOG")"
-assert_equal "All 7 files uploaded exactly once" "$(wc -l < "$POOL_LOG" | tr -d ' ')" "7"
-assert_true "Never more than 3 uploads at once (max seen: $max_active)" [ "$max_active" -le 3 ]
-assert_true "Uploads actually overlap (max seen: $max_active)" [ "$max_active" -ge 2 ]
-assert_true "7 one-second uploads finish well under 7s (took ${pool_secs}s)" [ "$pool_secs" -le 5 ]
-assert_equal "All slots released" "$(find "$UPLOAD_SLOT_DIR" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" "0"
-
-# A slot left by a killed job (dead pid) is reclaimed
-mkdir -p "$UPLOAD_SLOT_DIR/1"
-sh -c 'exit 0' & dead_pid=$!
-wait "$dead_pid"
-echo "$dead_pid" > "$UPLOAD_SLOT_DIR/1/pid"
-printf '%s' "$TEMP_DIR/pool/img1.jpg" > "$UPLOAD_SLOT_DIR/1/path"
-upload_slots_reclaim
-assert_true "Stale slot of a dead job is reclaimed" [ ! -d "$UPLOAD_SLOT_DIR/1" ]
-
-# ---------------------------------------------------------------------
-echo ""
-echo "--- 4. Batched startup scan ---"
+echo "--- 3. Batched startup scan ---"
 ROOT="$TEMP_DIR/watch"
 REQ_LOG="$TEMP_DIR/requests.log"
 : > "$REQ_LOG"
@@ -199,14 +156,29 @@ assert_equal "Name clash G with different content is not recorded" \
     "$(db_value "SELECT COUNT(*) FROM uploads WHERE path = '$(q "$G")';")" "0"
 
 echo ""
-echo "--- 5. Second scan (safety sweep) ---"
+echo "--- 4. Second scan (safety sweep) ---"
 : > "$REQ_LOG"
 run_media_scan sweep "$ROOT"
 assert_equal "Recorded files (A, B, E, F) are not hashed again; only D and G are" "$SCAN_HASHED" "2"
 assert_equal "Still-missing files are requested again" "$SCAN_NEW" "5"
 
 echo ""
-echo "--- 6. Empty history (first run) ---"
+echo "--- 4b. Permanent failures ---"
+save_permanent_failure "$H" 160 "$(get_file_ticks "$H")" "UNSUPPORTED: test"
+: > "$REQ_LOG"
+run_media_scan sweep "$ROOT"
+assert_equal "Unchanged file in failed_uploads is not requested" "$(grep -c "h_brand_new" "$REQ_LOG")" "0"
+assert_equal "...and is counted as skipped after a permanent failure" "$SCAN_FAILED" "1"
+assert_true "is_permanently_failed matches the unchanged file" is_permanently_failed "$H"
+make_file "$H" 170 H
+: > "$REQ_LOG"
+run_media_scan sweep "$ROOT"
+assert_equal "Once the file changes it is requested again" "$(grep -c "h_brand_new" "$REQ_LOG")" "1"
+if is_permanently_failed "$H"; then r=0; else r=1; fi
+assert_equal "is_permanently_failed is false after the change" "$r" "1"
+
+echo ""
+echo "--- 5. Empty history (first run) ---"
 rm -f "$DB" "$DB"-wal "$DB"-shm
 init_db >/dev/null 2>&1
 : > "$REQ_LOG"

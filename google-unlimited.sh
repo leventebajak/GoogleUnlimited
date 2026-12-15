@@ -24,19 +24,11 @@ NC='\033[0m'
 
 # Upload progress and adaptive speed tracking (BUG-05)
 LAST_UPLOAD_SPEED=0
-CURRENT_UPLOAD_PID=""
-CURRENT_UPLOAD_TMP=""
-CURRENT_UPLOAD_JFIF_DIR=""
 DELETE_FROM_HOST=0
 
-# Parallel upload pool: up to UPLOAD_JOBS gotohp processes at once (watch --jobs N).
-# Slots are directories under UPLOAD_SLOT_DIR, so the startup scan, the safety sweep and the
-# real-time watcher (a separate subshell) all share one limit.
+# Parallel uploads: up to UPLOAD_JOBS gotohp processes at once (watch --jobs N)
 UPLOAD_JOBS="${GU_UPLOAD_JOBS:-3}"
-UPLOAD_SLOT_DIR="$SCRIPT_DIR/.upload_slots"
-UPLOAD_POOL_PIDS=()
-UPLOAD_SLOT=""
-# SQLite busy timeout, so concurrent upload jobs wait for each other's writes instead of failing
+# SQLite busy timeout, so a status/stop command or a second process waits instead of failing
 SQLITE_BUSY_MS=15000
 # .NET ticks (100 ns units since 0001-01-01 UTC) at the Unix epoch. Windows stores
 # LastWriteTimeUtc.Ticks in uploads.last_write_ticks; we store the same value.
@@ -479,6 +471,14 @@ EOF
     db_sql "ALTER TABLE uploads ADD COLUMN last_write_ticks INTEGER;" 2>/dev/null || true
     db_sql "CREATE INDEX IF NOT EXISTS idx_uploads_file ON uploads(file_name, file_size);" 2>/dev/null || true
     db_sql "CREATE INDEX IF NOT EXISTS idx_uploads_hash ON uploads(content_hash);" 2>/dev/null || true
+    # Files that failed 3 times or that gotohp refused (shared with the Windows script)
+    db_sql "CREATE TABLE IF NOT EXISTS failed_uploads (
+    path             TEXT PRIMARY KEY,
+    file_size        INTEGER,
+    last_write_ticks INTEGER,
+    reason           TEXT,
+    failed_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);" 2>/dev/null || true
 }
 
 write_log() {
@@ -493,7 +493,33 @@ write_log() {
     db_sql <<EOF 2>/dev/null || true
 INSERT INTO logs(level, message) VALUES ('$escaped_level', '$escaped_msg');
 EOF
+    panel_clear
     echo "[$ts][$level] $msg"
+}
+
+# Files that failed 3 times or that gotohp refused: skipped until their size or timestamp changes
+save_permanent_failure() {
+    local escaped_path escaped_reason fsize="${2:-0}" ticks="${3:-}"
+    escaped_path="$(escape_sqlite_literal "$1")"
+    escaped_reason="$(escape_sqlite_literal "${4:-}")"
+    [[ "$fsize" =~ ^[0-9]+$ ]] || fsize=0
+    [[ "$ticks" =~ ^[0-9]+$ ]] || ticks="NULL"
+    db_sql "INSERT OR REPLACE INTO failed_uploads(path, file_size, last_write_ticks, reason) VALUES ('$escaped_path', $fsize, $ticks, '$escaped_reason');" 2>/dev/null || true
+}
+
+# True when PATH failed permanently and has not changed since (SIZE optional)
+is_permanently_failed() {
+    local escaped_path row fsize="${2:-}" ticks
+    escaped_path="$(escape_sqlite_literal "$1")"
+    row="$(db_sql "SELECT COALESCE(file_size, 0) || '|' || COALESCE(last_write_ticks, '') FROM failed_uploads WHERE path = '$escaped_path' LIMIT 1;" 2>/dev/null || true)"
+    [ -n "$row" ] || return 1
+    if ! [[ "$fsize" =~ ^[0-9]+$ ]]; then
+        file_stat "$1" || return 1
+        fsize="$FS_SIZE"
+    fi
+    [ "${row%%|*}" = "$fsize" ] || return 1
+    ticks="$(get_file_ticks "$1" 2>/dev/null || true)"
+    [ -n "$ticks" ] && [ "${row#*|}" = "$ticks" ]
 }
 
 is_uploaded() {
@@ -618,6 +644,7 @@ save_upload() {
     db_sql << EOF
 INSERT OR REPLACE INTO uploads(path, media_key, file_name, file_size, content_hash, last_write_ticks) VALUES ('$escaped_path', '$escaped_mkey', '$escaped_name', $fsize, '$escaped_hash', $ticks_sql);
 DELETE FROM retry_queue WHERE path = '$escaped_path';
+DELETE FROM failed_uploads WHERE path = '$escaped_path';
 EOF
 }
 
@@ -650,13 +677,9 @@ flush_retry_queue() {
     while IFS= read -r rfile; do
         [ -z "$rfile" ] && continue
         if [ -f "$rfile" ]; then
-            local rfname
-            rfname="$(basename "$rfile")"
-            local rsize_bytes
-            rsize_bytes=$(stat -c%s "$rfile" 2>/dev/null || stat -f%z "$rfile" 2>/dev/null || echo 0)
-            if ! upload_in_flight "$rfile" && ! is_uploaded "$rfile" "$rfname" "$rsize_bytes"; then
-                request_upload "$rfile"
-            fi
+            # request_upload skips files already queued or uploading; the upload loop
+            # checks the history before sending
+            request_upload "$rfile"
         else
             remove_retry "$rfile"
         fi
@@ -862,6 +885,112 @@ do_setup() {
 # ---------------------------------------------------------------------
 # ACTION: STATUS
 # ---------------------------------------------------------------------
+# PID of this installation's running watcher (from .watcher.pid), in RUNNING_PID
+watcher_running_pid() {
+    local pid=""
+    RUNNING_PID=""
+    [ -f "$PID_FILE" ] || return 1
+    pid="$(cat "$PID_FILE" 2>/dev/null || true)"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -r "/proc/$pid/cmdline" ]; then
+        grep -qa "google-unlimited" "/proc/$pid/cmdline" 2>/dev/null || return 1
+    else
+        ps -p "$pid" -o command= 2>/dev/null | grep -q "google-unlimited" || return 1
+    fi
+    RUNNING_PID="$pid"
+}
+
+# Prints what the running watcher is doing, from watcher_state.json
+show_live_watcher_state() {
+    if [ ! -r "$STATE_FILE" ]; then
+        echo -e "  ${GRAY}Live activity        : not available (watcher started by an older version?)${NC}"
+        return
+    fi
+    local k v phase="" sc_active="" sc_checked=0 sc_new=0
+    local b_active="" b_done=0 b_queued=0 b_done_bytes=0 b_queued_bytes=0 b_eta="" b_wait=0
+    local b_up=0 b_already=0 b_failed=0
+    local u_name=() u_phase=() u_sent=() u_total=() u_speed=()
+    while IFS="$US" read -r k v; do
+        case "$k" in
+            phase) phase="$v" ;;
+            scan.active) sc_active="$v" ;;
+            scan.checked) sc_checked="$v" ;;
+            scan.new) sc_new="$v" ;;
+            backlog.active) b_active="$v" ;;
+            backlog.done_files) b_done="$v" ;;
+            backlog.queued_files) b_queued="$v" ;;
+            backlog.done_bytes) b_done_bytes="$v" ;;
+            backlog.queued_bytes) b_queued_bytes="$v" ;;
+            backlog.eta_s) b_eta="$v" ;;
+            backlog.waiting) b_wait="$v" ;;
+            backlog.uploaded) b_up="$v" ;;
+            backlog.already_in_library) b_already="$v" ;;
+            backlog.failed) b_failed="$v" ;;
+            uploads.*.name) local i="${k#uploads.}"; u_name[${i%%.*}]="$v" ;;
+            uploads.*.phase) local i="${k#uploads.}"; u_phase[${i%%.*}]="$v" ;;
+            uploads.*.sent_bytes) local i="${k#uploads.}"; u_sent[${i%%.*}]="$v" ;;
+            uploads.*.total_bytes) local i="${k#uploads.}"; u_total[${i%%.*}]="$v" ;;
+            uploads.*.speed_bps) local i="${k#uploads.}"; u_speed[${i%%.*}]="$v" ;;
+        esac
+    done < <(json_flatten < "$STATE_FILE")
+
+    local phase_text="$phase"
+    case "$phase" in
+        scanning) phase_text="scanning watched folders" ;;
+        syncing) phase_text="uploading the startup backlog" ;;
+        sweeping) phase_text="running the safety sweep" ;;
+        watching) phase_text="watching for new files" ;;
+    esac
+    echo -e "  ${CYAN}Live activity        : $phase_text${NC}"
+    local mtime age
+    if file_stat "$STATE_FILE"; then
+        mtime="$FS_MTIME"
+        age=$(( $(date +%s) - mtime ))
+        if [ "$age" -gt 30 ]; then
+            echo -e "  ${YELLOW}                       (last update ${age}s ago - the watcher may be busy or stuck)${NC}"
+        fi
+    fi
+    if [ "$sc_active" = "true" ]; then
+        echo "  Scan progress        : $sc_checked files checked, $sc_new new so far"
+    fi
+    if [ "$b_active" = "true" ]; then
+        local line all="$b_queued_bytes"
+        [[ "$b_done_bytes" =~ ^[0-9]+$ ]] || b_done_bytes=0
+        [[ "$all" =~ ^[0-9]+$ ]] || all=0
+        [ "$b_done_bytes" -gt "$all" ] && all="$b_done_bytes"
+        fmt_bytes "$b_done_bytes"; line="$b_done of $b_queued files, $FMT_BYTES of "
+        fmt_bytes "$all"; line="$line$FMT_BYTES"
+        if [[ "$b_eta" =~ ^[0-9]+$ ]]; then
+            fmt_eta "$b_eta"
+            line="$line, $FMT_ETA"
+        fi
+        [ "${b_wait:-0}" -gt 0 ] 2>/dev/null && line="$line, $b_wait waiting"
+        echo "  Upload progress      : $line"
+        local j detail pct
+        [ "${#u_name[@]}" -gt 0 ] && for j in "${!u_name[@]}"; do
+            case "${u_phase[$j]:-}" in
+                checking) detail="checking library" ;;
+                finishing) detail="finishing" ;;
+                *)
+                    pct=0
+                    [ "${u_total[$j]:-0}" -gt 0 ] && pct=$(( ${u_sent[$j]:-0} * 100 / ${u_total[$j]} ))
+                    fmt_bytes "${u_sent[$j]:-0}"; detail="$pct%, $FMT_BYTES of "
+                    fmt_bytes "${u_total[$j]:-0}"; detail="$detail$FMT_BYTES"
+                    if [ "${u_speed[$j]:-0}" -gt 1024 ]; then
+                        fmt_bytes "${u_speed[$j]}"
+                        detail="$detail, $FMT_BYTES/s"
+                    fi
+                    ;;
+            esac
+            echo "    -> ${u_name[$j]}: $detail"
+        done
+    fi
+    if [ "${b_up:-0}" -gt 0 ] || [ "${b_already:-0}" -gt 0 ] || [ "${b_failed:-0}" -gt 0 ]; then
+        echo "  This run so far      : $b_up uploaded, $b_already already in library, $b_failed failed"
+    fi
+}
+
 do_status() {
     init_db
     echo ""
@@ -870,16 +999,31 @@ do_status() {
     echo -e "${GRAY}  Database: $DB${NC}"
     echo -e "${CYAN}==========================================================${NC}"
 
+    if watcher_running_pid; then
+        echo -e "  ${GREEN}Watcher Service State: RUNNING (PID $RUNNING_PID)${NC}"
+        show_live_watcher_state
+    else
+        echo -e "  ${GRAY}Watcher Service State: STOPPED (Not running)${NC}"
+    fi
+    echo ""
+
     local total_count
     total_count=$(db_sql "SELECT COUNT(*) FROM uploads;" 2>/dev/null || echo 0)
     local retry_count
     retry_count=$(db_sql "SELECT COUNT(*) FROM retry_queue;" 2>/dev/null || echo 0)
+    local failed_count
+    failed_count=$(db_sql "SELECT COUNT(*) FROM failed_uploads;" 2>/dev/null || echo 0)
 
     echo -e "  Total Uploaded Files : ${YELLOW}$total_count${NC}"
     if [ "$retry_count" -gt 0 ]; then
         echo -e "  Pending Retries      : ${RED}$retry_count${NC}"
     else
         echo -e "  Pending Retries      : ${GREEN}0${NC}"
+    fi
+    if [ "$failed_count" -gt 0 ]; then
+        echo -e "  Failed (not retried) : ${YELLOW}$failed_count${NC}"
+    else
+        echo -e "  Failed (not retried) : ${GREEN}0${NC}"
     fi
 
     echo ""
@@ -904,6 +1048,20 @@ do_status() {
             fname=$(basename "$fpath")
             echo -e "    ${YELLOW}$fname (attempt $attempts)${NC}"
         done <<< "$retries"
+    fi
+
+    if [ "$failed_count" -gt 0 ]; then
+        echo ""
+        echo -e "${YELLOW}  Failed Files (retried automatically once the file changes):${NC}"
+        local failed_rows
+        failed_rows=$(sqlite3 -cmd ".timeout $SQLITE_BUSY_MS" -separator "$US" "$DB" "SELECT failed_at, path, COALESCE(reason, '') FROM failed_uploads ORDER BY failed_at DESC LIMIT 20;" 2>/dev/null || true)
+        while IFS="$US" read -r failed_at fpath reason; do
+            [ -n "$fpath" ] || continue
+            echo -e "    ${YELLOW}[$failed_at] ${fpath##*[/\\]} - $reason${NC}"
+        done <<< "$failed_rows"
+        if [ "$failed_count" -gt 20 ]; then
+            echo -e "    ${YELLOW}... and $((failed_count - 20)) more${NC}"
+        fi
     fi
 
     echo -e "${CYAN}==========================================================${NC}"
@@ -1023,6 +1181,18 @@ do_stop() {
                 stopped=1
             fi
         fi
+    fi
+
+    # gotohp uploads of this installation that outlived their watcher (killed, crashed)
+    sleep 0.5
+    find_install_uploads
+    if [ "${#INSTALL_UPLOAD_PIDS[@]}" -gt 0 ]; then
+        local upid
+        for upid in "${INSTALL_UPLOAD_PIDS[@]}"; do
+            kill_tree "$upid" TERM
+            echo -e "${GREEN}[OK] Stopped running gotohp upload PID $upid${NC}"
+        done
+        stopped=1
     fi
 
     if [ "$stopped" -eq 1 ]; then
@@ -1195,419 +1365,47 @@ do_disable_startup() {
 
 # ---------------------------------------------------------------------
 # ACTION: CORE WATCHER & UPLOADER
+#   One loop in the watcher process owns the upload queue and every running gotohp
+#   process (like Update-UploadPool in WatchAndUpload.ps1). It starts up to UPLOAD_JOBS
+#   uploads at once, groups small files into batches when a backlog is waiting, samples
+#   each gotohp's read counter for real progress, draws the live panel and writes
+#   watcher_state.json for `status`.
 # ---------------------------------------------------------------------
-wait_for_file_ready() {
-    local fpath="$1"
-    [ ! -f "$fpath" ] && return 2
+BATCH_MAX=20                          # files per gotohp process when a backlog is queued
+BATCH_FILE_MAX_BYTES=$((50 * 1048576)) # larger files are always uploaded on their own
+READY_TIMEOUT_SECS=90                 # how long a growing/locked file may wait before the retry queue
+MAX_RETRY=3
+BAR_WIDTH=14
+STATE_FILE="$SCRIPT_DIR/watcher_state.json"
+TICK_TIMEOUT=1
+if [ "${BASH_VERSINFO[0]:-3}" -ge 4 ]; then
+    TICK_TIMEOUT=0.25
+fi
 
-    local last_size=-1
-    local stable_count=0
+# Upload queue (parallel arrays, consumed from Q_HEAD)
+Q_PATH=(); Q_PRE=(); Q_LEN=(); Q_NB=(); Q_FIRST=(); Q_PREV=()
+Q_HEAD=0
+Q_N=0
+# Running jobs, one per slot 0..UPLOAD_JOBS-1 (J_PID empty = free slot). Per-file lists are
+# joined with the unit separator, each followed by one.
+J_PID=(); J_PATHS=(); J_UPATHS=(); J_LENS=(); J_TICKS=(); J_TMPS=(); J_N=(); J_NAME=()
+J_BYTES=(); J_START=(); J_TIMEOUT=(); J_EST=(); J_READ=(); J_SENT=(); J_LASTSENT=(); J_LASTT=()
+J_SPEED=(); J_PHASE=(); J_REAL=(); J_TIMEDOUT=()
+# Totals for the current burst of uploads (reset when a new burst starts after an idle period)
+ST_QUEUED_FILES=0; ST_QUEUED_BYTES=0; ST_DONE_FILES=0; ST_DONE_BYTES=0
+ST_UPLOADED=0; ST_UPLOADED_BYTES=0; ST_ALREADY=0; ST_FAILED=0
+WATCHER_PHASE="starting"
+WATCHER_STARTED_AT=""
+SCAN_ACTIVE=0; SCAN_CHECKED=0; SCAN_NEW=0
+PANEL_MODE=""; PANEL_LINES=0; PANEL_WIDTH=100
+LAST_RENDER_MS=0; LAST_PLAIN_MS=0; LAST_STATE_MS=0
+EVENT_FD_OPEN=0
+RUN_DIR=""
+GOTOHP_CMD=()
+IO_COUNTERS=""
+NOW_MS=0
 
-    for ((i=0; i<30; i++)); do
-        [ ! -f "$fpath" ] && return 2
-        local size
-        size=$(stat -c%s "$fpath" 2>/dev/null || stat -f%z "$fpath" 2>/dev/null || echo 0)
-
-        if [ "$size" -le 0 ]; then
-            sleep 1
-            continue
-        fi
-
-        if [ "$size" -ne "$last_size" ]; then
-            last_size="$size"
-            stable_count=1
-            sleep 1
-            continue
-        else
-            stable_count=$((stable_count + 1))
-        fi
-
-        if [ "$stable_count" -ge 2 ]; then
-            local locked=0
-            if command -v lsof >/dev/null 2>&1; then
-                if lsof "$fpath" 2>/dev/null | grep -qE " (W|u) "; then
-                    locked=1
-                fi
-            elif command -v fuser >/dev/null 2>&1; then
-                if fuser -s "$fpath" 2>/dev/null; then
-                    locked=1
-                fi
-            fi
-
-            if [ "$locked" -eq 1 ]; then
-                sleep 1
-                continue
-            fi
-
-            return 0
-        fi
-
-        sleep 1
-    done
-    return 1
-}
-
-# invoke_upload PATH [prechecked]
-# "prechecked" means the batched scan already decided PATH needs uploading; only a cheap
-# "was it uploaded meanwhile?" lookup is done instead of the full is_uploaded check.
-invoke_upload() {
-    local fpath="$1"
-    local prechecked="${2:-}"
-    if [ -d "$fpath" ]; then
-        # Subfolder added or moved into watched directory (Issue #13)
-        while IFS= read -r -d '' sub_file; do
-            invoke_upload "$sub_file"
-        done < <(find "$fpath" -type f -print0 2>/dev/null)
-        return
-    fi
-    # Security: Skip symbolic links to prevent arbitrary file traversal
-    [ -L "$fpath" ] && return
-    [ ! -f "$fpath" ] && return
-    case "$fpath" in
-        */Modules/*) return ;;
-        *.db|*.db-wal|*.db-shm|*.config|*.tmp|*.crdownload|*.part) return ;;
-    esac
-
-    if ! is_media_file "$fpath"; then
-        return
-    fi
-
-    local fname
-    fname="$(basename "$fpath")"
-    local size_bytes
-    size_bytes=$(stat -c%s "$fpath" 2>/dev/null || stat -f%z "$fpath" 2>/dev/null || echo 0)
-    local size_mb
-    size_mb=$(awk -v b="$size_bytes" 'BEGIN { printf "%.2f", b/1048576 }')
-
-    # Dual-boot cross-platform deduplication check
-    if [ "$prechecked" = "prechecked" ]; then
-        if is_recorded_unchanged "$fpath" "$size_bytes"; then
-            return
-        fi
-    elif is_uploaded "$fpath" "$fname" "$size_bytes"; then
-        return
-    fi
-
-    # Live progress bar only when this is the only upload drawing to the terminal
-    local live=0
-    if [ -t 1 ] && [ "${UPLOAD_SHOW_PROGRESS:-1}" -eq 1 ]; then
-        live=1
-    fi
-
-    echo ""
-    echo "[$(date '+%H:%M:%S')] Detected  : $fname (${size_mb} MB)"
-    echo "             Path      : $fpath"
-
-    wait_for_file_ready "$fpath"
-    local status=$?
-    local escaped_path
-    escaped_path="$(escape_sqlite_literal "$fpath")"
-
-    if [ $status -eq 2 ]; then
-        remove_retry "$fpath"
-        return
-    elif [ $status -eq 1 ]; then
-        local prev
-        prev=$(db_sql <<EOF 2>/dev/null || echo 0
-SELECT attempts FROM retry_queue WHERE path = '$escaped_path';
-EOF
-)
-        [ -z "$prev" ] && prev=0
-        write_log "File still downloading/locked ($fname) - remaining in queue." "WARN"
-        save_retry "$fpath" "$prev"
-        return
-    fi
-
-    size_bytes=$(stat -c%s "$fpath" 2>/dev/null || stat -f%z "$fpath" 2>/dev/null || echo 0)
-    local upload_signature
-    upload_signature=$(stat -c '%s:%y' "$fpath" 2>/dev/null || stat -f '%z:%m' "$fpath" 2>/dev/null || echo "")
-    local upload_ticks
-    upload_ticks="$(get_file_ticks "$fpath" 2>/dev/null || true)"
-    load_upload_speed
-
-    # Prepare units and baseline estimation
-    local bar_width=14
-    local is_mb=1
-    local unit_name="MB"
-    local unit_div=1048576
-    if [ "$size_bytes" -lt 1048576 ]; then
-        is_mb=0
-        unit_name="KB"
-        unit_div=1024
-    fi
-    local total_formatted
-    total_formatted=$(awk -v b="$size_bytes" -v d="$unit_div" 'BEGIN { printf "%.1f", b / d }')
-
-    local timeout_seconds=$(( size_bytes / 51200 ))
-    [ "$timeout_seconds" -lt 600 ] && timeout_seconds=600
-
-    local est_speed
-    if [ "$size_bytes" -gt 1073741824 ]; then
-        est_speed=2097152
-    elif [ "${LAST_UPLOAD_SPEED:-0}" -gt 0 ]; then
-        est_speed="$LAST_UPLOAD_SPEED"
-    else
-        est_speed=3145728
-    fi
-
-    local est_total_sec
-    est_total_sec=$(awk -v b="$size_bytes" -v s="$est_speed" 'BEGIN { t = b / s; if (t < 3.0) t = 3.0; printf "%.1f", t }')
-
-    local out_tmp
-    out_tmp="$(mktemp "${TMPDIR:-/tmp}/gotohp_up_XXXXXX.log")"
-    chmod 600 "$out_tmp" 2>/dev/null || true
-    CURRENT_UPLOAD_TMP="$out_tmp"
-
-    local start_time
-    start_time=$(date +%s)
-
-    local extra_upload_args=()
-    if [ -n "${ALBUM_NAME:-}" ]; then
-        extra_upload_args+=(--album "$ALBUM_NAME")
-    fi
-
-    # JFIF is plain JPEG, but gotohp/Google Photos reject the extension: upload a .jpg copy
-    local upload_src="$fpath"
-    local jfif_tmp_dir=""
-    case "${fpath##*.}" in
-        [jJ][fF][iI][fF])
-            jfif_tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/gotohp_jfif_XXXXXX")"
-            local jfif_base
-            jfif_base="$(basename "$fpath")"
-            upload_src="$jfif_tmp_dir/${jfif_base%.*}.jpg"
-            if ! cp -p "$fpath" "$upload_src" 2>/dev/null; then
-                rm -rf "$jfif_tmp_dir" 2>/dev/null || true
-                jfif_tmp_dir=""
-                upload_src="$fpath"
-            fi
-            ;;
-    esac
-    CURRENT_UPLOAD_JFIF_DIR="$jfif_tmp_dir"
-
-    run_gotohp upload --no-tui "${extra_upload_args[@]+"${extra_upload_args[@]}"}" "$upload_src" > "$out_tmp" 2>&1 &
-    local upload_pid=$!
-    CURRENT_UPLOAD_PID="$upload_pid"
-
-    local initial_read
-    initial_read=$(get_process_io_read "$upload_pid")
-    local timed_out=0
-
-    while kill -0 "$upload_pid" 2>/dev/null; do
-        local now
-        now=$(date +%s)
-        local elapsed=$((now - start_time))
-        if [ "$elapsed" -ge "$timeout_seconds" ]; then
-            timed_out=1
-            pkill -P "$upload_pid" 2>/dev/null || true
-            kill -9 "$upload_pid" 2>/dev/null || true
-            break
-        fi
-
-        # Several uploads at once: no live bar, so skip computing one
-        if [ "$live" -ne 1 ]; then
-            sleep 0.2
-            continue
-        fi
-
-        local ratio=0.0
-        local uploaded_bytes=0
-
-        # 1. Primary real-time tracking: Process IO Transfer Counters
-        local current_read
-        current_read=$(get_process_io_read "$upload_pid")
-        local raw_delta=$((current_read - initial_read))
-        if [ "$raw_delta" -gt 0 ] && [ "$size_bytes" -gt 0 ]; then
-            uploaded_bytes=$(( raw_delta > size_bytes ? size_bytes : raw_delta ))
-            ratio=$(awk -v up="$uploaded_bytes" -v tot="$size_bytes" 'BEGIN {
-                r = up / tot;
-                if (r < 0.01) r = 0.01;
-                if (r > 0.99) r = 0.99;
-                printf "%.6f", r;
-            }')
-        fi
-
-        # 2. Fallback tracking: Adaptive monotonic progression if IO counters unavailable
-        local c_zero
-        c_zero=$(awk -v r="$ratio" 'BEGIN { print (r <= 0.0) ? 1 : 0 }')
-        if [ "$c_zero" -eq 1 ]; then
-            ratio=$(calculate_fallback_ratio "$elapsed" "$est_total_sec")
-            uploaded_bytes=$(awk -v tot="$size_bytes" -v r="$ratio" 'BEGIN { printf "%.0f", tot * r }')
-        fi
-
-        local bar
-        bar=$(render_progress_bar "$ratio" "$bar_width")
-        local pct
-        pct=$(awk -v r="$ratio" 'BEGIN { printf "%5.1f", r * 100 }')
-        local curr_formatted
-        curr_formatted=$(awk -v up="$uploaded_bytes" -v d="$unit_div" 'BEGIN { printf "%.1f", up / d }')
-
-        local eta_str=""
-        local c_fin
-        c_fin=$(awk -v r="$ratio" 'BEGIN { print (r >= 0.99) ? 1 : 0 }')
-        if [ "$c_fin" -eq 1 ]; then
-            eta_str=", finalizing..."
-        else
-            local c_act
-            c_act=$(awk -v r="$ratio" -v el="$elapsed" 'BEGIN { print (r > 0.03 && el > 0) ? 1 : 0 }')
-            if [ "$c_act" -eq 1 ]; then
-                local remain_bytes=$(( size_bytes - uploaded_bytes ))
-                [ "$remain_bytes" -lt 0 ] && remain_bytes=0
-                local speed_bytes
-                speed_bytes=$(awk -v up="$uploaded_bytes" -v el="$elapsed" 'BEGIN { printf "%.0f", up / el }')
-                if [ "$speed_bytes" -gt 1024 ]; then
-                    local remain_sec
-                    remain_sec=$(awk -v rem="$remain_bytes" -v spd="$speed_bytes" 'BEGIN { printf "%.1f", rem / spd }')
-                    eta_str=", $(format_remaining_time "$remain_sec")"
-                fi
-            fi
-        fi
-
-        if [ "$live" -eq 1 ]; then
-            printf "\r\033[2K  [%s] %s%% | %s / %s %s (%ss%s)" \
-                "$bar" "$pct" "$curr_formatted" "$total_formatted" "$unit_name" "$elapsed" "$eta_str"
-        fi
-
-        sleep 0.2
-    done
-
-    local exit_code=0
-    wait "$upload_pid" 2>/dev/null || exit_code=$?
-    if [ "$timed_out" -eq 1 ]; then
-        exit_code=124
-    fi
-
-    CURRENT_UPLOAD_PID=""
-    local end_time
-    end_time=$(date +%s)
-    local duration=$((end_time - start_time))
-    [ "$duration" -lt 1 ] && duration=1
-
-    local output=""
-    if [ -f "$out_tmp" ]; then
-        output="$(cat "$out_tmp")"
-        rm -f "$out_tmp" 2>/dev/null || true
-    fi
-    CURRENT_UPLOAD_TMP=""
-    if [ -n "$jfif_tmp_dir" ]; then
-        rm -rf "$jfif_tmp_dir" 2>/dev/null || true
-    fi
-    CURRENT_UPLOAD_JFIF_DIR=""
-
-    local mkey=""
-    mkey="$(echo "$output" | grep -o '"mediaKey": *"[^"]*"' | head -n1 | cut -d'"' -f4 || echo "")"
-    local err_msg=""
-    err_msg="$(echo "$output" | grep -o '"error": *"[^"]*"' | head -n1 | cut -d'"' -f4 || echo "")"
-    [ -z "$err_msg" ] && err_msg="$(echo "$output" | grep -o '"message": *"[^"]*"' | head -n1 | cut -d'"' -f4 || echo "")"
-
-    local is_success=0
-    if [ $exit_code -eq 0 ] && [ $timed_out -eq 0 ] && [ -z "$err_msg" ]; then
-        if echo "$output" | grep -q '"success": *true' || [ -n "$mkey" ]; then
-            is_success=1
-        fi
-    fi
-
-    local avg_speed=""
-    if [ "$duration" -gt 0 ] && [ "$size_bytes" -gt 0 ]; then
-        avg_speed=$(awk -v t="$duration" -v b="$size_bytes" 'BEGIN {
-            spd = b / t;
-            if (spd >= 1048576) {
-                printf " (%.1f MB/s)", spd / 1048576;
-            } else {
-                printf " (%.1f KB/s)", spd / 1024;
-            }
-        }')
-    fi
-
-    local done_bar=""
-    for ((i = 0; i < bar_width; i++)); do done_bar="${done_bar}#"; done
-    local fail_bar=""
-    for ((i = 0; i < bar_width; i++)); do fail_bar="${fail_bar}-"; done
-
-    if [ $is_success -eq 1 ]; then
-        if [ "$duration" -ge 1 ] && [ "$size_bytes" -ge 1048576 ]; then
-            LAST_UPLOAD_SPEED=$(awk -v cur="${LAST_UPLOAD_SPEED:-0}" -v t="$duration" -v b="$size_bytes" 'BEGIN {
-                spd = b / t;
-                if (cur <= 0) cur = 3145728;
-                new_spd = (cur * 0.4) + (spd * 0.6);
-                if (new_spd < 204800) new_spd = 204800;
-                if (new_spd > 209715200) new_spd = 209715200;
-                printf "%.0f", new_spd;
-            }')
-            save_upload_speed
-        fi
-
-        if [ "$live" -eq 1 ]; then
-            printf "\r\033[2K  [%s] 100.0%% [OK] Uploaded in %ss%s: %s (%s %s)\n" \
-                "$done_bar" "$duration" "$avg_speed" "$fname" "$total_formatted" "$unit_name"
-        else
-            echo "  [$done_bar] 100.0% [OK] Uploaded in ${duration}s${avg_speed}: $fname ($total_formatted $unit_name)"
-        fi
-        write_log "SUCCESS | $fname ($total_formatted $unit_name in ${duration}s$avg_speed)" "OK"
-        local source_changed=0
-        if [ "$DELETE_FROM_HOST" -eq 1 ] && [ -f "$fpath" ]; then
-            local current_signature
-            current_signature=$(stat -c '%s:%y' "$fpath" 2>/dev/null || stat -f '%z:%m' "$fpath" 2>/dev/null || echo "")
-            if [ -z "$upload_signature" ] || [ "$current_signature" != "$upload_signature" ]; then
-                source_changed=1
-            fi
-        fi
-
-        if [ "$source_changed" -eq 1 ]; then
-            write_log "Source changed during upload; keeping local file and queueing it again: $fname" "WARN"
-            save_retry "$fpath" 0
-        else
-            save_upload "$fpath" "$mkey" "$fname" "$size_bytes" "$upload_ticks"
-            if [ "$DELETE_FROM_HOST" -eq 1 ] && [ -f "$fpath" ]; then
-                if rm -f -- "$fpath"; then
-                    write_log "Deleted source after successful upload: $fname" "OK"
-                else
-                    write_log "Failed to delete uploaded source: $fpath" "ERROR"
-                fi
-            fi
-        fi
-    else
-        if [ "$timed_out" -eq 1 ]; then
-            if [ "$live" -eq 1 ]; then
-                printf "\r\033[2K  [%s] TIMED OUT after %ss: %s\n" "$fail_bar" "$duration" "$fname"
-            else
-                echo "  [$fail_bar] TIMED OUT after ${duration}s: $fname"
-            fi
-            write_log "TIMEOUT | Upload exceeded ${timeout_seconds}s threshold: $fname" "ERROR"
-        else
-            if [ "$live" -eq 1 ]; then
-                printf "\r\033[2K  [%s] FAILED in %ss: %s\n" "$fail_bar" "$duration" "$fname"
-            else
-                echo "  [$fail_bar] FAILED in ${duration}s: $fname"
-            fi
-        fi
-
-        local err_suffix=""
-        [ -n "$err_msg" ] && err_suffix=" ($err_msg)"
-
-        local attempts
-        attempts=$(db_sql <<EOF 2>/dev/null || echo 0
-SELECT attempts FROM retry_queue WHERE path = '$escaped_path';
-EOF
-)
-        [ -z "$attempts" ] && attempts=0
-        attempts=$((attempts + 1))
-        if [ "$attempts" -ge 3 ]; then
-            write_log "GAVE UP after $attempts upload attempts: $fname$err_suffix" "ERROR"
-            remove_retry "$fpath"
-        else
-            write_log "FAILED upload$err_suffix (attempt $attempts/3) - queued for retry: $fname" "WARN"
-            save_retry "$fpath" "$attempts"
-        fi
-    fi
-}
-
-# ---------------------------------------------------------------------
-# PARALLEL UPLOAD POOL
-#   Each upload runs invoke_upload in a background subshell holding one of UPLOAD_JOBS
-#   slots. A slot is a directory (mkdir is atomic) holding the job's pid and path, so
-#   the limit and the "already uploading" check also cover the watcher subshell.
-# ---------------------------------------------------------------------
-# Kill a process and all its descendants (pool job -> run_gotohp -> gotohp)
+# Kill a process and all its descendants
 kill_tree() {
     local pid="$1" sig="${2:-TERM}" child
     [ -n "$pid" ] || return 0
@@ -1617,86 +1415,78 @@ kill_tree() {
     kill -"$sig" "$pid" 2>/dev/null || true
 }
 
-load_upload_speed() {
-    local s=""
-    if [ -r "$UPLOAD_SLOT_DIR/speed" ]; then
-        IFS= read -r s < "$UPLOAD_SLOT_DIR/speed" || true
+# Milliseconds since the epoch in NOW_MS (no fork on bash 5)
+now_ms() {
+    if [ -n "${EPOCHREALTIME:-}" ]; then
+        local s="${EPOCHREALTIME%[.,]*}" f="${EPOCHREALTIME#*[.,]}000"
+        NOW_MS=$(( s * 1000 + 10#${f:0:3} ))
+    else
+        NOW_MS=$(( $(date +%s) * 1000 ))
     fi
-    if [[ "$s" =~ ^[0-9]+$ ]]; then
-        LAST_UPLOAD_SPEED="$s"
+}
+
+# Human-readable size in FMT_BYTES
+fmt_bytes() {
+    local b="${1:-0}"
+    [[ "$b" =~ ^[0-9]+$ ]] || b=0
+    if [ "$b" -ge 1073741824 ]; then
+        printf -v FMT_BYTES '%d.%02d GB' $((b / 1073741824)) $(( (b % 1073741824) * 100 / 1073741824 ))
+    elif [ "$b" -ge 1048576 ]; then
+        printf -v FMT_BYTES '%d.%d MB' $((b / 1048576)) $(( (b % 1048576) * 10 / 1048576 ))
+    else
+        printf -v FMT_BYTES '%d KB' $(( (b + 512) / 1024 ))
     fi
 }
 
-save_upload_speed() {
-    mkdir -p "$UPLOAD_SLOT_DIR" 2>/dev/null || true
-    printf '%s\n' "${LAST_UPLOAD_SPEED:-0}" > "$UPLOAD_SLOT_DIR/speed" 2>/dev/null || true
+# "~1h 2m left" style text in FMT_ETA
+fmt_eta() {
+    local s="${1:-0}"
+    [[ "$s" =~ ^[0-9]+$ ]] || s=0
+    if [ "$s" -ge 3600 ]; then
+        FMT_ETA="~$((s / 3600))h $(( (s % 3600) / 60 ))m left"
+    elif [ "$s" -ge 60 ]; then
+        FMT_ETA="~$((s / 60))m $((s % 60))s left"
+    elif [ "$s" -gt 0 ]; then
+        FMT_ETA="~${s}s left"
+    else
+        FMT_ETA="finishing..."
+    fi
 }
 
-# Free slots whose job died without cleaning up. With "all", slots that never got a pid
-# are freed too (only safe at startup, before this instance starts any job).
-upload_slots_reclaim() {
-    local mode="${1:-}" d pid
-    for d in "$UPLOAD_SLOT_DIR"/*; do
-        [ -d "$d" ] || continue
-        pid=""
-        if [ -r "$d/pid" ]; then
-            IFS= read -r pid < "$d/pid" || true
-        fi
-        if [ -z "$pid" ]; then
-            [ "$mode" = "all" ] && rm -rf "$d" 2>/dev/null
-        elif ! kill -0 "$pid" 2>/dev/null; then
-            rm -rf "$d" 2>/dev/null
-        fi
-    done
-    return 0
+# One-fork file facts: FS_SIZE and FS_MTIME (whole seconds)
+file_stat() {
+    local out
+    out="$(stat -c '%s %Y' "$1" 2>/dev/null || stat -f '%z %m' "$1" 2>/dev/null)" || return 1
+    [ -n "$out" ] || return 1
+    FS_SIZE="${out%% *}"
+    FS_MTIME="${out##* }"
+    [[ "$FS_SIZE" =~ ^[0-9]+$ ]] && [[ "$FS_MTIME" =~ ^[0-9]+$ ]]
 }
 
-# Is PATH being uploaded by any job right now?
-upload_in_flight() {
-    local fpath="$1" f p
-    for f in "$UPLOAD_SLOT_DIR"/*/path; do
-        [ -f "$f" ] || continue
-        p=""
-        IFS= read -r -d '' p < "$f" || true
-        [ "$p" = "$fpath" ] && return 0
-    done
+# Total bytes a process has read so far (rchar: every read, cached or not), in PROC_RCHAR.
+# Linux only; macOS has no cheap per-process counter, so progress is estimated there.
+proc_rchar() {
+    local k v
+    PROC_RCHAR=-1
+    [ -r "/proc/$1/io" ] || return 1
+    while read -r k v; do
+        if [ "$k" = "rchar:" ]; then
+            PROC_RCHAR="$v"
+            return 0
+        fi
+    done < "/proc/$1/io" 2>/dev/null
     return 1
 }
 
-upload_pool_reap() {
-    local alive=() p
-    for p in "${UPLOAD_POOL_PIDS[@]+"${UPLOAD_POOL_PIDS[@]}"}"; do
-        if kill -0 "$p" 2>/dev/null; then
-            alive+=("$p")
-        else
-            wait "$p" 2>/dev/null || true
-        fi
-    done
-    UPLOAD_POOL_PIDS=("${alive[@]+"${alive[@]}"}")
+io_counters_available() {
+    if [ -z "$IO_COUNTERS" ]; then
+        IO_COUNTERS=0
+        [ -r /proc/self/io ] && IO_COUNTERS=1
+    fi
+    [ "$IO_COUNTERS" -eq 1 ]
 }
 
-# Block until a slot is free, then claim it for PATH (sets UPLOAD_SLOT)
-upload_slot_acquire() {
-    local fpath="$1" i tries=0
-    mkdir -p "$UPLOAD_SLOT_DIR" 2>/dev/null || true
-    while true; do
-        for ((i = 1; i <= UPLOAD_JOBS; i++)); do
-            if mkdir "$UPLOAD_SLOT_DIR/$i" 2>/dev/null; then
-                printf '%s' "$fpath" > "$UPLOAD_SLOT_DIR/$i/path"
-                UPLOAD_SLOT="$i"
-                return 0
-            fi
-        done
-        upload_pool_reap
-        tries=$((tries + 1))
-        if [ $((tries % 25)) -eq 0 ]; then
-            upload_slots_reclaim
-        fi
-        sleep 0.2
-    done
-}
-
-# Cheap filters before taking a slot (same rules as invoke_upload)
+# Cheap filters before queueing (same rules as the scan)
 is_upload_candidate() {
     local fpath="$1"
     [ -L "$fpath" ] && return 1
@@ -1708,7 +1498,7 @@ is_upload_candidate() {
     is_media_file "$fpath"
 }
 
-# For scan results that were decided before the upload started: was PATH uploaded since,
+# For scan results decided before the upload started: was PATH uploaded since,
 # with this size and last-modified time?
 is_recorded_unchanged() {
     local fpath="$1" fsize="${2:-0}" ticks escaped_path count
@@ -1720,10 +1510,195 @@ is_recorded_unchanged() {
     [ "${count:-0}" -gt 0 ] 2>/dev/null
 }
 
-# Queue PATH (file or folder) for upload; returns as soon as a slot runs it.
-# Pass "prechecked" when the batched scan already decided the file needs uploading.
+# ---- JSON (gotohp's --no-tui summary and the state file) ----------------
+# Flattens the JSON object found in stdin into "key.path<US>value" lines,
+# e.g. "results.0.path<US>/x.jpg". No jq needed.
+JSON_FLATTEN_AWK='
+function out(v,   p, k) {
+    p = ""
+    for (k = 1; k <= d; k++) p = (k == 1 ? key[k] : p "." key[k])
+    print p US v
+}
+function hex(h,   i, c, r) {
+    r = 0; h = tolower(h)
+    for (i = 1; i <= 4; i++) {
+        c = index("0123456789abcdef", substr(h, i, 1))
+        if (c == 0) return -1
+        r = r * 16 + c - 1
+    }
+    return r
+}
+BEGIN { RS = "\001"; US = "\037" }
+{ doc = doc $0 }
+END {
+    s = doc; st = index(s, "{")
+    if (st == 0) exit
+    n = length(s); d = 0; i = st
+    while (i <= n) {
+        c = substr(s, i, 1)
+        if (c == "{") { d++; typ[d] = "o"; wantkey[d] = 1; key[d] = ""; i++; continue }
+        if (c == "[") { d++; typ[d] = "a"; idx[d] = 0; key[d] = "0"; i++; continue }
+        if (c == "}" || c == "]") { d--; i++; if (d <= 0) break; continue }
+        if (c == ",") {
+            if (typ[d] == "a") { idx[d]++; key[d] = idx[d] } else wantkey[d] = 1
+            i++; continue
+        }
+        if (c == "\"") {
+            i++; v = ""
+            while (i <= n) {
+                c = substr(s, i, 1)
+                if (c == "\\") {
+                    e = substr(s, i + 1, 1)
+                    if (e == "n" || e == "r" || e == "t") v = v " "
+                    else if (e == "u") {
+                        h = substr(s, i + 2, 4); cp = hex(h)
+                        if (cp >= 32 && cp < 127) v = v sprintf("%c", cp)
+                        else if (cp >= 0 && cp < 32) v = v " "
+                        else v = v "\\u" h
+                        i += 4
+                    } else if (e != "b" && e != "f") v = v e
+                    i += 2; continue
+                }
+                if (c == "\"") { i++; break }
+                v = v c; i++
+            }
+            if (typ[d] == "o" && wantkey[d]) { key[d] = v; wantkey[d] = 0 } else out(v)
+            continue
+        }
+        if (c ~ /[-0-9a-zA-Z.+]/) {
+            j = i
+            while (j <= n && substr(s, j, 1) ~ /[-0-9a-zA-Z.+]/) j++
+            out(substr(s, i, j - i)); i = j; continue
+        }
+        i++
+    }
+}'
+
+json_flatten() {
+    awk "$JSON_FLATTEN_AWK"
+}
+
+# gotohp per-file results from its JSON on stdin, one line per path:
+# PATH<US>success<US>mediaKey<US>error<US>skipCode<US>skipReason
+gotohp_results() {
+    json_flatten | awk '
+        BEGIN { FS = US = "\037" }
+        {
+            k = $1; v = substr($0, length($1) + 2)
+            if (k !~ /^results\.[0-9]+\./) next
+            split(k, parts, "."); r = parts[2]; f = parts[3]
+            if (!(r in seen)) { seen[r] = 1; order[++cnt] = r }
+            if (f == "paths") { np[r]++; pp[r, np[r]] = v } else val[r, f] = v
+        }
+        END {
+            for (i = 1; i <= cnt; i++) {
+                r = order[i]
+                rest = US val[r, "success"] US val[r, "mediaKey"] US val[r, "error"] US val[r, "skipCode"] US val[r, "skipReason"]
+                if (val[r, "path"] != "") print val[r, "path"] rest
+                for (j = 1; j <= np[r]; j++) if (pp[r, j] != val[r, "path"]) print pp[r, j] rest
+            }
+        }'
+}
+
+json_escape() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\r'/\\r}"
+    JE="$s"
+}
+
+# Local time in ISO 8601 with a "+01:00" offset, in ISO_NOW
+iso_now() {
+    local t
+    if [ "${BASH_VERSINFO[0]:-3}" -ge 5 ] || { [ "${BASH_VERSINFO[0]:-3}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 2 ]; }; then
+        printf -v t '%(%Y-%m-%dT%H:%M:%S%z)T' -1
+    else
+        t="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+    fi
+    ISO_NOW="${t:0:${#t}-2}:${t:${#t}-2}"
+}
+
+# ---- Queue ------------------------------------------------------------
+queue_waiting() { QW=$((Q_N - Q_HEAD)); }
+
+queue_contains() {
+    local i
+    for ((i = Q_HEAD; i < Q_N; i++)); do
+        [ "${Q_PATH[$i]}" = "$1" ] && return 0
+    done
+    return 1
+}
+
+# Move the head entry to the back of the queue
+queue_rotate() {
+    local h="$Q_HEAD"
+    Q_PATH[Q_N]="${Q_PATH[$h]}"; Q_PRE[Q_N]="${Q_PRE[$h]}"; Q_LEN[Q_N]="${Q_LEN[$h]}"
+    Q_NB[Q_N]="${Q_NB[$h]}"; Q_FIRST[Q_N]="${Q_FIRST[$h]}"; Q_PREV[Q_N]="${Q_PREV[$h]}"
+    Q_N=$((Q_N + 1))
+    Q_HEAD=$((Q_HEAD + 1))
+}
+
+# Drop consumed entries once they make up most of the arrays
+queue_compact() {
+    [ "$Q_HEAD" -ge 1000 ] || return 0
+    [ $((Q_HEAD * 2)) -ge "$Q_N" ] || return 0
+    if [ "$Q_HEAD" -ge "$Q_N" ]; then
+        Q_PATH=(); Q_PRE=(); Q_LEN=(); Q_NB=(); Q_FIRST=(); Q_PREV=()
+    else
+        Q_PATH=("${Q_PATH[@]:Q_HEAD}"); Q_PRE=("${Q_PRE[@]:Q_HEAD}"); Q_LEN=("${Q_LEN[@]:Q_HEAD}")
+        Q_NB=("${Q_NB[@]:Q_HEAD}"); Q_FIRST=("${Q_FIRST[@]:Q_HEAD}"); Q_PREV=("${Q_PREV[@]:Q_HEAD}")
+    fi
+    Q_N=$((Q_N - Q_HEAD))
+    Q_HEAD=0
+}
+
+stats_reset() {
+    ST_QUEUED_FILES=0; ST_QUEUED_BYTES=0; ST_DONE_FILES=0; ST_DONE_BYTES=0
+    ST_UPLOADED=0; ST_UPLOADED_BYTES=0; ST_ALREADY=0; ST_FAILED=0
+}
+
+# Number of running jobs in ACTIVE_JOBS
+pool_count() {
+    local s
+    ACTIVE_JOBS=0
+    for ((s = 0; s < UPLOAD_JOBS; s++)); do
+        [ -n "${J_PID[$s]:-}" ] && ACTIVE_JOBS=$((ACTIVE_JOBS + 1))
+    done
+}
+
+pool_busy() {
+    pool_count
+    [ "$ACTIVE_JOBS" -gt 0 ] || [ "$Q_HEAD" -lt "$Q_N" ]
+}
+
+path_in_flight() {
+    local s
+    for ((s = 0; s < UPLOAD_JOBS; s++)); do
+        [ -n "${J_PID[$s]:-}" ] || continue
+        case "$US${J_PATHS[$s]}" in *"$US$1$US"*) return 0 ;; esac
+    done
+    return 1
+}
+
+# Every queued or uploading path, one per line
+pool_dump_paths() {
+    local s
+    if [ "$Q_HEAD" -lt "$Q_N" ]; then
+        printf '%s\n' "${Q_PATH[@]:Q_HEAD}"
+    fi
+    for ((s = 0; s < UPLOAD_JOBS; s++)); do
+        [ -n "${J_PID[$s]:-}" ] || continue
+        printf '%s' "${J_PATHS[$s]}" | tr '\037' '\n'
+    done
+}
+
+# Queue PATH (file or folder) for upload; never blocks.
+# "prechecked": the batched scan already decided the file needs uploading (SIZE optional).
 request_upload() {
-    local fpath="$1" prechecked="${2:-}"
+    local fpath="$1" pre="${2:-}" len="${3:-}"
     if [ -d "$fpath" ] && [ ! -L "$fpath" ]; then
         # Subfolder added or moved into watched directory (Issue #13)
         local sub_file
@@ -1732,49 +1707,805 @@ request_upload() {
         done < <(find "$fpath" -type f -print0 2>/dev/null)
         return 0
     fi
-    is_upload_candidate "$fpath" || return 0
-    upload_in_flight "$fpath" && return 0
+    if [ "$pre" != "prechecked" ]; then
+        is_upload_candidate "$fpath" || return 0
+        path_in_flight "$fpath" && return 0
+        queue_contains "$fpath" && return 0
+    fi
+    # A new burst after an idle period starts fresh totals for the backlog line
+    if [ "$SCAN_ACTIVE" -eq 0 ] && ! pool_busy; then
+        stats_reset
+    fi
+    if ! [[ "$len" =~ ^[0-9]+$ ]]; then
+        len=0
+        file_stat "$fpath" && len="$FS_SIZE"
+    fi
+    Q_PATH[Q_N]="$fpath"; Q_PRE[Q_N]="$pre"; Q_LEN[Q_N]="$len"
+    Q_NB[Q_N]=0; Q_FIRST[Q_N]=0; Q_PREV[Q_N]=-1
+    Q_N=$((Q_N + 1))
+    ST_QUEUED_FILES=$((ST_QUEUED_FILES + 1))
+    ST_QUEUED_BYTES=$((ST_QUEUED_BYTES + len))
+}
 
-    upload_slot_acquire "$fpath"
-    local slot="$UPLOAD_SLOT_DIR/$UPLOAD_SLOT"
-    local show_progress=0
-    [ "$UPLOAD_JOBS" -le 1 ] && show_progress=1
-    (
-        trap 'rm -rf "$slot" 2>/dev/null' EXIT
-        trap 'kill_tree "$CURRENT_UPLOAD_PID" KILL; rm -f "$CURRENT_UPLOAD_TMP" 2>/dev/null; [ -n "$CURRENT_UPLOAD_JFIF_DIR" ] && rm -rf "$CURRENT_UPLOAD_JFIF_DIR" 2>/dev/null; exit 143' TERM INT HUP
-        if [ -n "${BASHPID:-}" ]; then
-            echo "$BASHPID" > "$slot/pid"
-        else
-            sh -c 'echo "$PPID"' > "$slot/pid"
+# ---- Readiness (non-blocking, like Get-FileReadiness) --------------------
+# Is a writer holding FILE open? (recordings, downloads in progress)
+file_locked() {
+    if command -v lsof >/dev/null 2>&1; then
+        lsof -F a -- "$1" 2>/dev/null | grep -q '^a[wu]'
+    elif command -v fuser >/dev/null 2>&1; then
+        fuser -s "$1" 2>/dev/null
+    else
+        return 1
+    fi
+}
+
+# Probes queue entry I: PROBE is READY, WAIT or NOT_FOUND. A file is ready when it is
+# non-empty, not growing (unchanged since the previous probe or untouched for 10s+) and,
+# if it changed in the last minute, not held open by a writer.
+probe_ready() {
+    local i="$1" p="${Q_PATH[$1]}" now_s age
+    if ! file_stat "$p"; then
+        PROBE="NOT_FOUND"
+        return
+    fi
+    if [ "$FS_SIZE" -le 0 ]; then
+        PROBE="WAIT"
+        return
+    fi
+    now_s=$((NOW_MS / 1000))
+    age=$((now_s - FS_MTIME))
+    if [ "$age" -lt 10 ] && [ "${Q_PREV[$i]}" != "$FS_SIZE" ]; then
+        Q_PREV[$i]="$FS_SIZE"
+        PROBE="WAIT"
+        return
+    fi
+    if [ "$age" -lt 60 ] && file_locked "$p"; then
+        Q_PREV[$i]="$FS_SIZE"
+        PROBE="WAIT"
+        return
+    fi
+    PROBE="READY"
+}
+
+# Checks queue entry I and prepares it: returns 0 (ready: E_* set), 1 (drop) or 2 (probe later)
+prepare_entry() {
+    local i="$1" p="${Q_PATH[$1]}"
+    E_TMP=""
+    case "$p" in */Modules/*) return 1 ;; esac
+    if [ -L "$p" ]; then
+        return 1
+    fi
+    if [ ! -f "$p" ]; then
+        remove_retry "$p"
+        return 1
+    fi
+    path_in_flight "$p" && return 1
+
+    probe_ready "$i"
+    if [ "$PROBE" = "NOT_FOUND" ]; then
+        remove_retry "$p"
+        return 1
+    fi
+    if [ "$PROBE" = "WAIT" ]; then
+        [ "${Q_FIRST[$i]}" -eq 0 ] && Q_FIRST[$i]="$NOW_MS"
+        if [ $(( (NOW_MS - Q_FIRST[i]) / 1000 )) -lt "$READY_TIMEOUT_SECS" ]; then
+            return 2
         fi
-        UPLOAD_SHOW_PROGRESS="$show_progress"
-        invoke_upload "$fpath" "$prechecked"
-    ) < /dev/null &
-    UPLOAD_POOL_PIDS+=("$!")
+        local prev
+        prev="$(retry_attempts "$p")"
+        write_log "File still downloading or locked (${p##*/}) - remaining in queue for completion." "WARN"
+        save_retry "$p" "$prev"
+        return 1
+    fi
+
+    if [ "${Q_PRE[$i]}" = "prechecked" ]; then
+        is_recorded_unchanged "$p" "$FS_SIZE" && return 1
+    else
+        is_uploaded "$p" "${p##*/}" "$FS_SIZE" && return 1
+        is_permanently_failed "$p" "$FS_SIZE" && return 1
+    fi
+
+    E_PATH="$p"
+    E_UPATH="$p"
+    E_LEN="$FS_SIZE"
+    E_TICKS="$(get_file_ticks "$p" 2>/dev/null || true)"
+    # JFIF is plain JPEG, but gotohp/Google Photos reject the extension: upload a .jpg copy
+    case "${p##*.}" in
+        [jJ][fF][iI][fF])
+            E_TMP="$(mktemp -d "${TMPDIR:-/tmp}/gotohp_jfif_XXXXXX")" || return 1
+            local base="${p##*/}"
+            E_UPATH="$E_TMP/${base%.*}.jpg"
+            if ! cp -p "$p" "$E_UPATH" 2>/dev/null; then
+                write_log "Could not prepare JPEG copy of $base" "ERROR"
+                rm -rf "$E_TMP" 2>/dev/null
+                return 1
+            fi
+            ;;
+    esac
+    return 0
 }
 
-# Wait until every upload started by this process has finished
-upload_pool_wait() {
-    upload_pool_reap
-    while [ "${#UPLOAD_POOL_PIDS[@]}" -gt 0 ]; do
-        sleep 0.2
-        upload_pool_reap
+# ---- Jobs -------------------------------------------------------------
+# Resolves and verifies the gotohp binary once for the upload loop
+pool_init_gotohp() {
+    local bin
+    bin="$(get_gotohp_bin)"
+    [ -n "$bin" ] || return 1
+    verify_binary "$bin" >/dev/null 2>&1 || return 2
+    GOTOHP_CMD=("$bin")
+    if [ -f "$SCRIPT_DIR/gotohp.config" ]; then
+        GOTOHP_CMD+=("--config" "$SCRIPT_DIR/gotohp.config")
+    fi
+    return 0
+}
+
+pool_run_dir() {
+    if [ -z "$RUN_DIR" ] || [ ! -d "$RUN_DIR" ]; then
+        RUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gotohp_run_XXXXXX")"
+    fi
+}
+
+# Launches one gotohp process in slot S for the prepared batch B_*
+job_start() {
+    local s="$1" n="${#B_PATHS[@]}" total=0 k joined
+    for ((k = 0; k < n; k++)); do
+        total=$((total + B_LENS[k]))
+    done
+    pool_run_dir
+
+    # During a large backlog the panel already shows what is being uploaded; only
+    # announce individual files when the watcher picks up something new
+    if [ "$ST_QUEUED_FILES" -le "$UPLOAD_JOBS" ] && [ "$n" -eq 1 ]; then
+        fmt_bytes "${B_LENS[0]}"
+        say_plain "[$(date '+%H:%M:%S')] Detected  : ${B_PATHS[0]##*/} ($FMT_BYTES)"
+        say_plain "             Path      : ${B_PATHS[0]}"
+    fi
+
+    local args=(upload --no-tui)
+    if [ "$n" -gt 1 ]; then
+        # Concurrency comes from the pool's parallel processes; keep each batch sequential
+        args+=(--threads 1)
+    fi
+    if [ -n "${ALBUM_NAME:-}" ]; then
+        args+=(--album "$ALBUM_NAME")
+    fi
+    "${GOTOHP_CMD[@]}" "${args[@]}" "${B_UPATHS[@]}" > "$RUN_DIR/job$s.out" 2> "$RUN_DIR/job$s.err" < /dev/null &
+    J_PID[s]=$!
+
+    printf -v joined "%s$US" "${B_PATHS[@]}"; J_PATHS[s]="$joined"
+    printf -v joined "%s$US" "${B_UPATHS[@]}"; J_UPATHS[s]="$joined"
+    printf -v joined "%s$US" "${B_LENS[@]}"; J_LENS[s]="$joined"
+    printf -v joined "%s$US" "${B_TICKS[@]}"; J_TICKS[s]="$joined"
+    printf -v joined "%s$US" "${B_TMPS[@]}"; J_TMPS[s]="$joined"
+    J_N[s]="$n"
+    if [ "$n" -eq 1 ]; then
+        J_NAME[s]="${B_PATHS[0]##*/}"
+    else
+        J_NAME[s]="batch of $n"
+    fi
+    now_ms
+    J_BYTES[s]="$total"; J_START[s]="$NOW_MS"; J_LASTT[s]="$NOW_MS"
+    J_READ[s]=0; J_SENT[s]=0; J_LASTSENT[s]=0; J_SPEED[s]=0
+    J_PHASE[s]="checking"; J_REAL[s]=0; J_TIMEDOUT[s]=0
+
+    local timeout_s=0 t
+    for ((k = 0; k < n; k++)); do
+        t=$(( B_LENS[k] / 51200 ))
+        [ "$t" -lt 600 ] && t=600
+        timeout_s=$((timeout_s + t))
+    done
+    J_TIMEOUT[s]=$((timeout_s * 1000))
+
+    # Estimated speed for the fallback progress; parallel uploads share the link
+    local est
+    if [ "$total" -gt 1073741824 ]; then
+        est=2097152
+    elif [ "${LAST_UPLOAD_SPEED:-0}" -gt 0 ]; then
+        est="$LAST_UPLOAD_SPEED"
+    else
+        est=3145728
+    fi
+    pool_count
+    est=$(( est / ACTIVE_JOBS ))
+    [ "$est" -lt 1 ] && est=1
+    J_EST[s]=$(( total * 1000 / est ))
+    [ "${J_EST[s]}" -lt 3000 ] && J_EST[s]=3000
+}
+
+# Updates slot S's progress. gotohp reads each file twice: once to hash it (checked
+# against the library), then again while sending it, in step with the network. So
+# for a job of B bytes:  read <= B -> "checking",  B < read < 2B -> "uploading" with
+# sent ~ read - B,  read >= 2B -> "finishing". A file already in the library is read once.
+job_sample() {
+    local s="$1" total="${J_BYTES[$1]}"
+    [ "$total" -lt 1 ] && total=1
+    now_ms
+    if io_counters_available && proc_rchar "${J_PID[$s]}"; then
+        [ "$PROC_RCHAR" -gt "${J_READ[$s]}" ] && J_READ[s]="$PROC_RCHAR"
+        local read="${J_READ[$s]}" sent dt rate
+        sent=$((read - total))
+        [ "$sent" -lt 0 ] && sent=0
+        [ "$sent" -gt "$total" ] && sent="$total"
+        dt=$((NOW_MS - J_LASTT[s]))
+        if [ "$dt" -ge 500 ]; then
+            rate=$(( (sent - J_LASTSENT[s]) * 1000 / dt ))
+            [ "$rate" -lt 0 ] && rate=0
+            if [ "${J_SPEED[$s]}" -le 0 ]; then
+                J_SPEED[s]="$rate"
+            else
+                J_SPEED[s]=$(( (J_SPEED[s] * 6 + rate * 4) / 10 ))
+            fi
+            J_LASTSENT[s]="$sent"
+            J_LASTT[s]="$NOW_MS"
+        fi
+        J_SENT[s]="$sent"
+        if [ "$read" -lt "$total" ]; then
+            J_PHASE[s]="checking"
+        elif [ "$sent" -ge "$total" ]; then
+            J_PHASE[s]="finishing"
+        else
+            J_PHASE[s]="uploading"
+        fi
+        J_REAL[s]=1
+        return
+    fi
+    # Counter gone (process just exited) after real samples: keep the last values
+    [ "${J_REAL[$s]}" -eq 1 ] && return
+
+    # Fallback (macOS): adaptive estimate, monotonic, never stalls below 99%
+    local el=$((NOW_MS - J_START[s])) est="${J_EST[$s]}" r over denom x e
+    if [ "$el" -lt "$est" ]; then
+        r=$(( el * 900 / est ))
+        [ "$r" -lt 10 ] && r=10
+    else
+        over=$((el - est))
+        denom="$est"
+        [ "$denom" -lt 30000 ] && denom=30000
+        x=$(( over * 1000 / denom ))
+        e=$(( 1000000000 / (1000000 + x * 1000 + x * x / 2) ))   # ~ 1000 * exp(-x/1000)
+        r=$(( 900 + 90 * (1000 - e) / 1000 ))
+    fi
+    [ "$r" -gt 990 ] && r=990
+    J_SENT[s]=$(( total * r / 1000 ))
+    if [ "$el" -gt 800 ]; then
+        J_SPEED[s]=$(( J_SENT[s] * 1000 / el ))
+    else
+        J_SPEED[s]=0
+    fi
+    if [ "$r" -ge 990 ]; then
+        J_PHASE[s]="finishing"
+    else
+        J_PHASE[s]="uploading"
+    fi
+}
+
+retry_attempts() {
+    local escaped a
+    escaped="$(escape_sqlite_literal "$1")"
+    a="$(db_sql "SELECT attempts FROM retry_queue WHERE path = '$escaped';" 2>/dev/null || true)"
+    [[ "$a" =~ ^[0-9]+$ ]] || a=0
+    echo "$a"
+}
+
+# Handles slot S after its gotohp process exited (or timed out)
+job_complete() {
+    local s="$1" pid="${J_PID[$1]}" code=0
+    wait "$pid" 2>/dev/null || code=$?
+    local timed_out="${J_TIMEDOUT[$s]}"
+    [ "$timed_out" -eq 1 ] && code=124
+    now_ms
+    local dur_ms=$((NOW_MS - J_START[s]))
+    [ "$dur_ms" -lt 1 ] && dur_ms=1
+    local stdout="" stderr=""
+    stdout="$(cat "$RUN_DIR/job$s.out" 2>/dev/null)"
+    stderr="$(cat "$RUN_DIR/job$s.err" 2>/dev/null)"
+
+    local results=() line
+    while IFS= read -r line; do
+        results+=("$line")
+    done < <(printf '%s' "$stdout" | gotohp_results)
+
+    # A file already in the library is read once (hash) and never sent: tell the user so
+    local already=0 total="${J_BYTES[$s]}"
+    if [ "${J_REAL[$s]}" -eq 1 ] && [ "$total" -gt 0 ] && [ $((J_READ[s] * 2)) -lt $((total * 3)) ]; then
+        already=1
+    fi
+
+    # Whole-output interpretation, used when gotohp gives no per-file result for a single file
+    local mkey cli_err explicit=0
+    mkey="$(printf '%s' "$stdout" | grep -o '"mediaKey": *"[^"]*"' | head -n1 | cut -d'"' -f4)"
+    cli_err="$(printf '%s' "$stdout" | grep -o '"error": *"[^"]*"' | head -n1 | cut -d'"' -f4)"
+    [ -z "$cli_err" ] && cli_err="$(printf '%s' "$stdout" | grep -o '"message": *"[^"]*"' | head -n1 | cut -d'"' -f4)"
+    if [ -z "$cli_err" ] && [ -n "$stderr" ]; then
+        cli_err="$(printf '%s' "$stderr" | tr '\n' ' ' | sed 's/^ *//; s/ *$//')"
+    fi
+    if printf '%s' "$stdout" | grep -q '"success": *true' || [ -n "$mkey" ]; then
+        explicit=1
+    fi
+
+    local paths=() upaths=() lens=() ticks=() tmps=()
+    IFS="$US" read -r -d '' -a paths < <(printf '%s' "${J_PATHS[$s]}")
+    IFS="$US" read -r -d '' -a upaths < <(printf '%s' "${J_UPATHS[$s]}")
+    IFS="$US" read -r -d '' -a lens < <(printf '%s' "${J_LENS[$s]}")
+    IFS="$US" read -r -d '' -a ticks < <(printf '%s' "${J_TICKS[$s]}" | sed "s/$US$US/${US}-$US/g; s/^$US/-$US/")
+    IFS="$US" read -r -d '' -a tmps < <(printf '%s' "${J_TMPS[$s]}" | sed "s/$US$US/${US}-$US/g; s/^$US/-$US/")
+    local n="${J_N[$s]}" k ok_count=0
+    local secs_text
+    printf -v secs_text '%d.%d' $((dur_ms / 1000)) $(( (dur_ms % 1000) / 100 ))
+
+    for ((k = 0; k < n; k++)); do
+        local p="${paths[$k]}" up="${upaths[$k]}" len="${lens[$k]:-0}" tk="${ticks[$k]:-}" name
+        [ "$tk" = "-" ] && tk=""
+        name="${p##*/}"
+        local found=0 success=0 key="" err="" skip="" r f
+        if [ "$timed_out" -eq 0 ]; then
+            for r in "${results[@]+"${results[@]}"}"; do
+                if [ "${r%%"$US"*}" = "$up" ]; then
+                    found=1
+                    local fields=()
+                    IFS="$US" read -r -d '' -a fields < <(printf '%s%s' "$r" "$US")
+                    key="${fields[2]:-}"
+                    err="${fields[3]:-}"
+                    if [ "${fields[1]:-}" = "true" ] && [ -z "$err" ]; then
+                        success=1
+                    elif [ -n "${fields[4]:-}" ]; then
+                        skip="${fields[4]}"
+                        [ -n "${fields[5]:-}" ] && skip="$skip: ${fields[5]}"
+                    fi
+                    break
+                fi
+            done
+        fi
+        if [ "$found" -eq 0 ]; then
+            if [ "$n" -eq 1 ]; then
+                key="$mkey"
+                err="$cli_err"
+                if [ "$code" -eq 0 ] && [ "$timed_out" -eq 0 ] && [ -z "$cli_err" ] && [ "$explicit" -eq 1 ]; then
+                    success=1
+                fi
+            elif [ "$timed_out" -eq 1 ]; then
+                err="batch timed out"
+            elif [ -n "$cli_err" ]; then
+                err="$cli_err"
+            else
+                err="no result reported by gotohp"
+            fi
+        fi
+
+        ST_DONE_FILES=$((ST_DONE_FILES + 1))
+        ST_DONE_BYTES=$((ST_DONE_BYTES + len))
+        fmt_bytes "$len"
+        local size_text="$FMT_BYTES"
+
+        if [ "$success" -eq 1 ]; then
+            ok_count=$((ok_count + 1))
+            if [ "$already" -eq 1 ]; then
+                ST_ALREADY=$((ST_ALREADY + 1))
+                write_log "ALREADY IN LIBRARY | $name ($size_text) - recorded, nothing sent" "OK"
+            else
+                ST_UPLOADED=$((ST_UPLOADED + 1))
+                ST_UPLOADED_BYTES=$((ST_UPLOADED_BYTES + len))
+                if [ "$n" -eq 1 ]; then
+                    fmt_bytes $(( len * 1000 / dur_ms ))
+                    write_log "SUCCESS | $name ($size_text in ${secs_text}s, $FMT_BYTES/s)" "OK"
+                else
+                    write_log "SUCCESS | $name ($size_text, batch)" "OK"
+                fi
+            fi
+            local changed=0
+            if [ "$DELETE_FROM_HOST" -eq 1 ] && [ -f "$p" ]; then
+                local cur_ticks=""
+                cur_ticks="$(get_file_ticks "$p" 2>/dev/null || true)"
+                if ! file_stat "$p" || [ "$FS_SIZE" != "$len" ] || [ -z "$tk" ] || [ "$cur_ticks" != "$tk" ]; then
+                    changed=1
+                fi
+            fi
+            if [ "$changed" -eq 1 ]; then
+                write_log "Source changed during upload; keeping local file and queueing it again: $name" "WARN"
+                save_retry "$p" 0
+            else
+                save_upload "$p" "$key" "$name" "$len" "$tk"
+                if [ "$DELETE_FROM_HOST" -eq 1 ] && [ -f "$p" ]; then
+                    if rm -f -- "$p"; then
+                        write_log "Deleted source after successful upload: $name" "OK"
+                    else
+                        write_log "Failed to delete uploaded source: $p" "ERROR"
+                    fi
+                fi
+            fi
+            continue
+        fi
+
+        ST_FAILED=$((ST_FAILED + 1))
+        if [ -n "$skip" ]; then
+            # gotohp deliberately refused the file: retrying will not help until it changes
+            write_log "SKIPPED by gotohp: $name ($skip) - not retried unless the file changes" "WARN"
+            save_permanent_failure "$p" "$len" "$tk" "$skip"
+            remove_retry "$p"
+            continue
+        fi
+        if [ "$timed_out" -eq 1 ]; then
+            write_log "TIMEOUT | Upload exceeded $((J_TIMEOUT[s] / 1000))s threshold: $name" "ERROR"
+        elif [ -n "$err" ]; then
+            write_log "CLI error for $name: $err" "WARN"
+        fi
+        local attempts
+        attempts=$(( $(retry_attempts "$p") + 1 ))
+        if [ "$attempts" -ge "$MAX_RETRY" ]; then
+            write_log "GAVE UP after $attempts upload attempts: $name - not retried unless the file changes" "ERROR"
+            local reason="$err"
+            [ -z "$reason" ] && reason="upload failed $attempts times"
+            save_permanent_failure "$p" "$len" "$tk" "$reason"
+            remove_retry "$p"
+        else
+            local suffix=""
+            [ -n "$err" ] && suffix=" ($err)"
+            write_log "FAILED upload$suffix (attempt $attempts/$MAX_RETRY) - queued for retry: $name" "WARN"
+            save_retry "$p" "$attempts"
+        fi
+    done
+
+    # Per-stream speed scaled by concurrency approximates total link throughput
+    if [ "$ok_count" -gt 0 ] && [ "$dur_ms" -ge 1000 ] && [ "$total" -ge 1048576 ]; then
+        pool_count
+        local spd=$(( total * 1000 * ACTIVE_JOBS / dur_ms ))
+        local cur="${LAST_UPLOAD_SPEED:-0}"
+        [ "$cur" -le 0 ] && cur=3145728
+        LAST_UPLOAD_SPEED=$(( (cur * 4 + spd * 6) / 10 ))
+        [ "$LAST_UPLOAD_SPEED" -lt 204800 ] && LAST_UPLOAD_SPEED=204800
+        [ "$LAST_UPLOAD_SPEED" -gt 209715200 ] && LAST_UPLOAD_SPEED=209715200
+    fi
+
+    for f in "${tmps[@]+"${tmps[@]}"}"; do
+        [ -n "$f" ] && [ "$f" != "-" ] && rm -rf "$f" 2>/dev/null
+    done
+    rm -f "$RUN_DIR/job$s.out" "$RUN_DIR/job$s.err" 2>/dev/null
+    if [ -f "$SCRIPT_DIR/gotohp.config" ]; then
+        chmod 600 "$SCRIPT_DIR/gotohp.config" 2>/dev/null || true
+    fi
+    J_PID[s]=""
+    J_PATHS[s]=""
+}
+
+# Reap finished or timed-out jobs, sample running ones
+pool_poll_jobs() {
+    local s
+    for ((s = 0; s < UPLOAD_JOBS; s++)); do
+        [ -n "${J_PID[$s]:-}" ] || continue
+        if kill -0 "${J_PID[$s]}" 2>/dev/null; then
+            now_ms
+            if [ $((NOW_MS - J_START[s])) -ge "${J_TIMEOUT[$s]}" ]; then
+                J_TIMEDOUT[s]=1
+                kill_tree "${J_PID[$s]}" KILL
+                job_complete "$s"
+            else
+                job_sample "$s"
+            fi
+        else
+            job_complete "$s"
+        fi
     done
 }
 
-# Stop every running upload job (this process's and the watcher subshell's)
-upload_pool_stop() {
-    local p d pid
-    for p in "${UPLOAD_POOL_PIDS[@]+"${UPLOAD_POOL_PIDS[@]}"}"; do
-        kill_tree "$p" TERM
+# Start queued uploads up to the slot limit. When many files are waiting, small files
+# are grouped so one gotohp process (one start-up and sign-in) handles several.
+pool_fill() {
+    [ "${#GOTOHP_CMD[@]}" -gt 0 ] || return 0
+    now_ms
+    local now="$NOW_MS" budget=$((Q_N - Q_HEAD)) s free
+    while [ "$budget" -gt 0 ]; do
+        free=""
+        for ((s = 0; s < UPLOAD_JOBS; s++)); do
+            if [ -z "${J_PID[$s]:-}" ]; then
+                free="$s"
+                break
+            fi
+        done
+        [ -n "$free" ] || break
+        local waiting=$((Q_N - Q_HEAD)) batch=1
+        if [ "$waiting" -gt $((UPLOAD_JOBS * 2)) ]; then
+            batch=$(( (waiting + UPLOAD_JOBS - 1) / UPLOAD_JOBS ))
+            [ "$batch" -gt "$BATCH_MAX" ] && batch="$BATCH_MAX"
+        fi
+        B_PATHS=(); B_UPATHS=(); B_LENS=(); B_TICKS=(); B_TMPS=()
+        while [ "${#B_PATHS[@]}" -lt "$batch" ] && [ "$budget" -gt 0 ] && [ "$Q_HEAD" -lt "$Q_N" ]; do
+            local h="$Q_HEAD"
+            if [ "${Q_NB[$h]}" -gt "$now" ]; then
+                queue_rotate
+                budget=$((budget - 1))
+                continue
+            fi
+            # Large files always go alone so one video does not hold back a whole batch
+            local large=0
+            [ "${Q_LEN[$h]}" -ge "$BATCH_FILE_MAX_BYTES" ] && large=1
+            if [ "$large" -eq 1 ] && [ "${#B_PATHS[@]}" -gt 0 ]; then
+                break
+            fi
+            budget=$((budget - 1))
+            local rc=0
+            prepare_entry "$h" || rc=$?
+            if [ "$rc" -eq 2 ]; then
+                # Not ready yet: probe again in 2s without blocking other uploads
+                Q_NB[h]=$((now + 2000))
+                queue_rotate
+                continue
+            fi
+            Q_HEAD=$((Q_HEAD + 1))
+            if [ "$rc" -eq 0 ]; then
+                B_PATHS+=("$E_PATH"); B_UPATHS+=("$E_UPATH"); B_LENS+=("$E_LEN")
+                B_TICKS+=("$E_TICKS"); B_TMPS+=("$E_TMP")
+                [ "$large" -eq 1 ] && break
+            else
+                # Dropped (already uploaded, vanished, still locked...): no longer part of the backlog
+                ST_DONE_FILES=$((ST_DONE_FILES + 1))
+                ST_DONE_BYTES=$((ST_DONE_BYTES + Q_LEN[h]))
+            fi
+        done
+        if [ "${#B_PATHS[@]}" -gt 0 ]; then
+            job_start "$free"
+        fi
     done
-    for d in "$UPLOAD_SLOT_DIR"/*; do
-        [ -r "$d/pid" ] || continue
-        pid=""
-        IFS= read -r pid < "$d/pid" || true
-        [ -n "$pid" ] && kill_tree "$pid" TERM
+    queue_compact
+}
+
+# ---- Live panel -------------------------------------------------------
+panel_init() {
+    if [ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ]; then
+        PANEL_MODE="tty"
+        local w
+        w="$(tput cols 2>/dev/null || echo "${COLUMNS:-100}")"
+        [[ "$w" =~ ^[0-9]+$ ]] || w=100
+        PANEL_WIDTH=$((w - 1))
+        [ "$PANEL_WIDTH" -lt 40 ] && PANEL_WIDTH=40
+    else
+        PANEL_MODE="plain"
+        PANEL_WIDTH=200
+    fi
+}
+
+panel_clear() {
+    [ "$PANEL_LINES" -gt 0 ] || return 0
+    local i
+    printf '\r\033[2K'
+    for ((i = 1; i < PANEL_LINES; i++)); do
+        printf '\033[1A\033[2K'
     done
-    UPLOAD_POOL_PIDS=()
+    printf '\r'
+    PANEL_LINES=0
+}
+
+# Permanent console output: clears the live panel first (say: with colour escapes)
+say() {
+    panel_clear
+    echo -e "$@"
+}
+
+say_plain() {
+    panel_clear
+    printf '%s\n' "$*"
+}
+
+job_line() {
+    local s="$1" total="${J_BYTES[$1]}" ratio filled bar="" i detail name
+    [ "$total" -lt 1 ] && total=1
+    ratio=$(( J_SENT[s] * 1000 / total ))
+    [ "$ratio" -gt 1000 ] && ratio=1000
+    filled=$(( ratio * BAR_WIDTH / 1000 ))
+    for ((i = 0; i < BAR_WIDTH; i++)); do
+        if [ "$i" -lt "$filled" ]; then bar="$bar#"; else bar="$bar-"; fi
+    done
+    case "${J_PHASE[$s]}" in
+        checking) detail="checking library..." ;;
+        finishing) detail="finishing..." ;;
+        *)
+            fmt_bytes "${J_SENT[$s]}"; detail="$FMT_BYTES / "
+            fmt_bytes "$total"; detail="$detail$FMT_BYTES"
+            if [ "${J_SPEED[$s]}" -gt 1024 ]; then
+                fmt_bytes "${J_SPEED[$s]}"
+                fmt_eta $(( (total - J_SENT[s]) / J_SPEED[s] ))
+                detail="$detail  $FMT_BYTES/s  $FMT_ETA"
+            fi
+            ;;
+    esac
+    name="${J_NAME[$s]}"
+    [ "${#name}" -gt 28 ] && name="${name:0:25}..."
+    printf -v LINE '  [%s] %3d%%  %-28s  %s' "$bar" $((ratio / 10)) "$name" "$detail"
+}
+
+backlog_line() {
+    local s sent=0 speed=0 done_bytes all left
+    for ((s = 0; s < UPLOAD_JOBS; s++)); do
+        [ -n "${J_PID[$s]:-}" ] || continue
+        sent=$((sent + J_SENT[s]))
+        [ "${J_SPEED[$s]}" -gt 0 ] && speed=$((speed + J_SPEED[s]))
+    done
+    done_bytes=$((ST_DONE_BYTES + sent))
+    all="$ST_QUEUED_BYTES"
+    [ "$done_bytes" -gt "$all" ] && all="$done_bytes"
+    fmt_bytes "$done_bytes"
+    LINE="  Uploading $ST_DONE_FILES of $ST_QUEUED_FILES files | $FMT_BYTES of "
+    fmt_bytes "$all"
+    LINE="$LINE$FMT_BYTES"
+    left=$((all - done_bytes))
+    if [ "$speed" -gt 1024 ] && [ "$left" -gt 0 ]; then
+        fmt_eta $((left / speed))
+        LINE="$LINE | $FMT_ETA"
+    fi
+    queue_waiting
+    [ "$QW" -gt 0 ] && LINE="$LINE | $QW waiting"
+    BACKLOG_SPEED="$speed"
+}
+
+# Lines of the live panel in P_LINES (empty when there is nothing to show)
+panel_build() {
+    local s
+    P_LINES=()
+    pool_count
+    if [ "$SCAN_ACTIVE" -eq 1 ] && [ "$SCAN_CHECKED" -gt 0 ]; then
+        P_LINES+=("  Scanning: $SCAN_CHECKED files checked, $SCAN_NEW new so far")
+    fi
+    if [ "$ST_QUEUED_FILES" -gt 1 ] && [ "$ACTIVE_JOBS" -gt 0 ]; then
+        backlog_line
+        P_LINES+=("$LINE")
+    fi
+    for ((s = 0; s < UPLOAD_JOBS; s++)); do
+        [ -n "${J_PID[$s]:-}" ] || continue
+        job_line "$s"
+        P_LINES+=("$LINE")
+    done
+}
+
+# Redraws the panel in place (TTY), or prints its first line every 15s (not a TTY)
+panel_render() {
+    [ -n "$PANEL_MODE" ] || return 0
+    now_ms
+    if [ "${1:-}" != "force" ] && [ $((NOW_MS - LAST_RENDER_MS)) -lt 250 ]; then
+        return 0
+    fi
+    LAST_RENDER_MS="$NOW_MS"
+    panel_build
+    if [ "${#P_LINES[@]}" -eq 0 ]; then
+        panel_clear
+        return 0
+    fi
+    local i out=""
+    for ((i = 0; i < ${#P_LINES[@]}; i++)); do
+        if [ "${#P_LINES[$i]}" -gt "$PANEL_WIDTH" ]; then
+            P_LINES[i]="${P_LINES[$i]:0:PANEL_WIDTH-3}..."
+        fi
+    done
+    if [ "$PANEL_MODE" != "tty" ]; then
+        if [ $((NOW_MS - LAST_PLAIN_MS)) -ge 15000 ]; then
+            LAST_PLAIN_MS="$NOW_MS"
+            printf '%s\n' "${P_LINES[0]}"
+        fi
+        return 0
+    fi
+    panel_clear
+    for ((i = 0; i < ${#P_LINES[@]}; i++)); do
+        [ "$i" -gt 0 ] && out="$out"$'\n'
+        out="$out${P_LINES[$i]}"
+    done
+    printf '%s' "$out"
+    PANEL_LINES="${#P_LINES[@]}"
+}
+
+# ---- Live state file (for `status`) -------------------------------------
+# Same fields as Get-WatcherStateObject in WatchAndUpload.ps1; rewritten every 2s,
+# atomically (temp file + mv) and readable by the owner only.
+write_watcher_state() {
+    [ -n "$WATCHER_STARTED_AT" ] || return 0
+    now_ms
+    if [ "${1:-}" != "force" ] && [ $((NOW_MS - LAST_STATE_MS)) -lt 2000 ]; then
+        return 0
+    fi
+    LAST_STATE_MS="$NOW_MS"
+    local s ups="" sent=0 speed=0 busy=false scan_active=false eta="null" left retries
+    for ((s = 0; s < UPLOAD_JOBS; s++)); do
+        [ -n "${J_PID[$s]:-}" ] || continue
+        sent=$((sent + J_SENT[s]))
+        [ "${J_SPEED[$s]}" -gt 0 ] && speed=$((speed + J_SPEED[s]))
+        json_escape "${J_NAME[$s]}"
+        [ -n "$ups" ] && ups="$ups,"
+        ups="$ups{\"name\":\"$JE\",\"files\":${J_N[$s]},\"phase\":\"${J_PHASE[$s]}\",\"sent_bytes\":${J_SENT[$s]},\"total_bytes\":${J_BYTES[$s]},\"speed_bps\":${J_SPEED[$s]},\"elapsed_s\":$(( (NOW_MS - J_START[s]) / 1000 ))}"
+    done
+    pool_busy && busy=true
+    [ "$SCAN_ACTIVE" -eq 1 ] && scan_active=true
+    left=$((ST_QUEUED_BYTES - ST_DONE_BYTES - sent))
+    [ "$left" -lt 0 ] && left=0
+    if [ "$busy" = true ] && [ "$speed" -gt 1024 ] && [ "$left" -gt 0 ]; then
+        eta=$((left / speed))
+    fi
+    retries="$(db_sql "SELECT COUNT(*) FROM retry_queue;" 2>/dev/null || echo 0)"
+    [[ "$retries" =~ ^[0-9]+$ ]] || retries=0
+    queue_waiting
+    iso_now
+    local json
+    json="{\"pid\":$$,\"started_at\":\"$WATCHER_STARTED_AT\",\"updated_at\":\"$ISO_NOW\",\"phase\":\"$WATCHER_PHASE\","
+    json="$json\"scan\":{\"active\":$scan_active,\"checked\":$SCAN_CHECKED,\"new\":$SCAN_NEW},"
+    json="$json\"backlog\":{\"active\":$busy,\"queued_files\":$ST_QUEUED_FILES,\"done_files\":$ST_DONE_FILES,"
+    json="$json\"queued_bytes\":$ST_QUEUED_BYTES,\"done_bytes\":$((ST_DONE_BYTES + sent)),\"uploaded\":$ST_UPLOADED,"
+    json="$json\"already_in_library\":$ST_ALREADY,\"failed\":$ST_FAILED,\"waiting\":$QW,\"eta_s\":$eta},"
+    json="$json\"uploads\":[$ups],\"retry_queue\":$retries,\"parallel_slots\":$UPLOAD_JOBS}"
+    if printf '%s\n' "$json" > "$STATE_FILE.tmp" 2>/dev/null; then
+        chmod 600 "$STATE_FILE.tmp" 2>/dev/null
+        mv -f "$STATE_FILE.tmp" "$STATE_FILE" 2>/dev/null || rm -f "$STATE_FILE.tmp" 2>/dev/null
+    fi
+}
+
+# ---- Loop -------------------------------------------------------------
+# One step of the upload loop
+pool_tick() {
+    pool_poll_jobs
+    pool_fill
+    panel_render
+    write_watcher_state
+}
+
+# Waits up to one tick for file events from the watcher and queues them
+pool_wait_event() {
+    if [ "$EVENT_FD_OPEN" -ne 1 ]; then
+        sleep "$TICK_TIMEOUT"
+        return 0
+    fi
+    local line n=0
+    if IFS= read -r -t "$TICK_TIMEOUT" -u 7 line; then
+        process_watch_event "$line"
+        # Drain a burst (e.g. a folder copied in) without waiting a tick per file
+        while [ "$n" -lt 500 ] && IFS= read -r -t 0.01 -u 7 line 2>/dev/null; do
+            process_watch_event "$line"
+            n=$((n + 1))
+        done
+    fi
+}
+
+process_watch_event() {
+    [ -n "$1" ] || return 0
+    request_upload "$1"
+}
+
+# Run the loop until every queued and running upload has finished
+pool_drain() {
+    pool_tick
+    while pool_busy; do
+        pool_wait_event
+        pool_tick
+    done
+    panel_render force
+}
+
+# Synchronous single-path upload (kept for callers that need to wait for the result)
+invoke_upload() {
+    request_upload "$1"
+    pool_drain
+}
+
+# Stop every running upload of this watcher
+pool_stop_all() {
+    local s f tmps=()
+    for ((s = 0; s < UPLOAD_JOBS; s++)); do
+        [ -n "${J_PID[$s]:-}" ] || continue
+        kill_tree "${J_PID[$s]}" TERM
+        IFS="$US" read -r -d '' -a tmps < <(printf '%s' "${J_TMPS[$s]:-}")
+        for f in "${tmps[@]+"${tmps[@]}"}"; do
+            [ -n "$f" ] && rm -rf "$f" 2>/dev/null
+        done
+        J_PID[s]=""
+    done
+}
+
+# gotohp uploads started from this installation's binaries that are still running
+# (e.g. after the watcher was killed): PIDs in INSTALL_UPLOAD_PIDS
+find_install_uploads() {
+    local pid cmd
+    INSTALL_UPLOAD_PIDS=()
+    for pid in $(pgrep -f "gotohp" 2>/dev/null); do
+        [ "$pid" = "$$" ] && continue
+        cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || continue
+        case "$cmd" in
+            "$SCRIPT_DIR"/gotohp*" upload"*|*" $SCRIPT_DIR"/gotohp*" upload"*) INSTALL_UPLOAD_PIDS+=("$pid") ;;
+        esac
+    done
 }
 
 # ---------------------------------------------------------------------
@@ -1827,39 +2558,61 @@ hash_files_parallel() {
         done' sh 2>/dev/null | cat > "$out"
 }
 
-# Hand each path in FILE to the upload pool (time spent waiting for a free slot is
-# added to SCAN_WAIT_SECONDS so the scan's own duration can be reported)
+# Queue each "SIZE<US>PATH" line of FILE for upload (never blocks). A sweep leaves out
+# files that are already queued or uploading.
 scan_dispatch_new() {
-    local mode="$1" list="$2" f t0
+    local mode="$1" list="$2" line f size
     [ -s "$list" ] || return 0
-    t0=$(date +%s)
-    while IFS= read -r f; do
-        [ -z "$f" ] && continue
+    if [ "$mode" = "sweep" ]; then
+        pool_dump_paths > "$list.busy"
+        awk -v busy="$list.busy" 'BEGIN { FS = "\037" } FILENAME == busy { b[$0] = 1; next } !($2 in b)' \
+            "$list.busy" "$list" > "$list.todo"
+        mv -f "$list.todo" "$list"
+    fi
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        size="${line%%"$US"*}"
+        f="${line#*"$US"}"
         SCAN_NEW=$((SCAN_NEW + 1))
         if [ "$mode" = "sweep" ]; then
-            write_log "Sweep caught missed file: $(basename "$f")" "WARN"
+            write_log "Sweep detected new file: ${f##*/}" "INFO"
         fi
-        request_upload "$f" prechecked
+        request_upload "$f" prechecked "$size"
     done < "$list"
-    SCAN_WAIT_SECONDS=$(( SCAN_WAIT_SECONDS + $(date +%s) - t0 ))
+}
+
+# Run the upload loop while background work (PID) is going on
+scan_pump_while() {
+    local pid="$1" hashlist="$2" hashes="$3" total_hash done_hash=0
+    total_hash="$(wc -l < "$hashlist" | tr -d ' ')"
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ -f "$hashes" ]; then
+            done_hash="$(wc -l < "$hashes" | tr -d ' ')"
+        fi
+        SCAN_CHECKED=$((SCAN_MEDIA - total_hash + done_hash))
+        pool_wait_event
+        pool_tick
+    done
 }
 
 # run_media_scan startup|sweep DIR...
-# Sets SCAN_MEDIA, SCAN_HASHED, SCAN_NEW and SCAN_SECONDS (excluding time spent waiting
-# for upload slots).
+# Sets SCAN_MEDIA, SCAN_HASHED, SCAN_NEW, SCAN_FAILED (unchanged files that failed for good
+# earlier) and SCAN_SECONDS. While it runs, SCAN_ACTIVE/SCAN_CHECKED drive the live panel.
 run_media_scan() {
     local mode="$1"
     shift
     SCAN_MEDIA=0
     SCAN_HASHED=0
     SCAN_NEW=0
+    SCAN_FAILED=0
     SCAN_SECONDS=0
-    SCAN_WAIT_SECONDS=0
+    SCAN_CHECKED=0
     [ $# -gt 0 ] || return 0
+    SCAN_ACTIVE=1
     local start_ts
     start_ts=$(date +%s)
     local work
-    work="$(mktemp -d "${TMPDIR:-/tmp}/gotohp_scan_XXXXXX")" || return 1
+    work="$(mktemp -d "${TMPDIR:-/tmp}/gotohp_scan_XXXXXX")" || { SCAN_ACTIVE=0; return 1; }
 
     list_files_with_stat "$@" > "$work/files"
     # Upload history: path, size, hash, timestamp as SECONDS.FFFFFFF, file name
@@ -1871,12 +2624,21 @@ SELECT path, COALESCE(file_size, 0), COALESCE(content_hash, ''),
        COALESCE(file_name, '')
 FROM uploads
 WHERE instr(path, char(10)) = 0 AND instr(COALESCE(file_name, ''), char(10)) = 0;" > "$work/db" 2>/dev/null || : > "$work/db"
+    # Permanent failures: skipped while size and timestamp are unchanged
+    sqlite3 -cmd ".timeout $SQLITE_BUSY_MS" -separator "$US" "$DB" "
+SELECT path, COALESCE(file_size, 0),
+       CASE WHEN last_write_ticks IS NULL OR last_write_ticks < $TICKS_EPOCH_OFFSET THEN ''
+            ELSE printf('%d.%07d', (last_write_ticks - $TICKS_EPOCH_OFFSET) / 10000000,
+                                   (last_write_ticks - $TICKS_EPOCH_OFFSET) % 10000000) END
+FROM failed_uploads WHERE instr(path, char(10)) = 0;" > "$work/failed" 2>/dev/null || : > "$work/failed"
 
     # Classify: new -> upload, touch -> same content (record timestamp), check -> hash first
     : > "$work/new"; : > "$work/touch"; : > "$work/check"; : > "$work/hashlist"
-    SCAN_MEDIA="$(awk -v extre="$MEDIA_EXT_REGEX" -v dbf="$work/db" -v newf="$work/new" -v touchf="$work/touch" \
-        -v checkf="$work/check" -v hashf="$work/hashlist" '
-        BEGIN { FS = "\037"; US = "\037"; media = 0 }
+    local counts
+    counts="$(awk -v extre="$MEDIA_EXT_REGEX" -v dbf="$work/db" -v failf="$work/failed" -v newf="$work/new" \
+        -v touchf="$work/touch" -v checkf="$work/check" -v hashf="$work/hashlist" '
+        BEGIN { FS = "\037"; US = "\037"; media = 0; failed = 0 }
+        FILENAME == failf { fsize[$1] = $2 + 0; ftick[$1] = $3; next }
         FILENAME == dbf {
             p = $1
             indb[p] = 1; dsize[p] = $2 + 0; dhash[p] = $3; dtick[p] = $4
@@ -1907,8 +2669,9 @@ WHERE instr(path, char(10)) = 0 AND instr(COALESCE(file_name, ''), char(10)) = 0
             d = index(mt, "."); if (d > 0) { s = substr(mt, 1, d - 1); f = substr(mt, d + 1) }
             mtn = s "." substr(f "0000000", 1, 7)
             size += 0
+            if ((path in fsize) && fsize[path] == size && ftick[path] == mtn) { failed++; next }
             if (path in indb) {
-                if (dsize[path] > 0 && size > 0 && dsize[path] != size) { print path > newf; next }
+                if (dsize[path] > 0 && size > 0 && dsize[path] != size) { print size US path > newf; next }
                 if (dtick[path] != "" && dtick[path] == mtn) next
                 if (dhash[path] == "") { print path US mtn > touchf; next }
                 print "P" US path US size US mtn US dhash[path] > checkf
@@ -1921,11 +2684,14 @@ WHERE instr(path, char(10)) = 0 AND instr(COALESCE(file_name, ''), char(10)) = 0
                 print path > hashf
                 next
             }
-            print path > newf
+            print size US path > newf
         }
-        END { print media }
-    ' "$work/db" "$work/files")"
+        END { print media, failed }
+    ' "$work/failed" "$work/db" "$work/files")"
+    SCAN_MEDIA="${counts%% *}"
+    SCAN_FAILED="${counts##* }"
     [[ "$SCAN_MEDIA" =~ ^[0-9]+$ ]] || SCAN_MEDIA=0
+    [[ "$SCAN_FAILED" =~ ^[0-9]+$ ]] || SCAN_FAILED=0
     SCAN_HASHED="$(wc -l < "$work/hashlist" | tr -d ' ')"
 
     # Hash in the background while new files start uploading
@@ -1934,7 +2700,9 @@ WHERE instr(path, char(10)) = 0 AND instr(COALESCE(file_name, ''), char(10)) = 0
     hash_files_parallel "$work/hashlist" "$work/hashes" "$jobs" &
     local hash_pid=$!
     scan_dispatch_new "$mode" "$work/new"
+    scan_pump_while "$hash_pid" "$work/hashlist" "$work/hashes"
     wait "$hash_pid" 2>/dev/null || true
+    SCAN_CHECKED="$SCAN_MEDIA"
     [ -f "$work/hashes" ] || : > "$work/hashes"
 
     : > "$work/new2"; : > "$work/dual"
@@ -1946,14 +2714,14 @@ WHERE instr(path, char(10)) = 0 AND instr(COALESCE(file_name, ''), char(10)) = 0
             cur = (path in hash) ? hash[path] : ""
             if (cur == "") next   # unreadable right now: leave it for the next scan
             if ($1 == "P") {
-                if (cur != $5) print path > newf
+                if (cur != $5) print $3 US path > newf
                 else print path US $4 >> touchf
             } else if (index(" " $6 " ", " " cur " ") > 0) {
                 print path US $5 US $3 US $4 US cur US 0 > dualf
             } else if ($7 == 1) {
                 print path US $5 US $3 US $4 US cur US 1 > dualf
             } else {
-                print path > newf
+                print $3 US path > newf
             }
         }
     ' "$work/hashes" "$work/check"
@@ -1999,8 +2767,9 @@ WHERE instr(path, char(10)) = 0 AND instr(COALESCE(file_name, ''), char(10)) = 0
     done < <(find "$@" -type f -name "*${NL}*" -print0 2>/dev/null)
 
     rm -rf "$work" 2>/dev/null || true
-    SCAN_SECONDS=$(( $(date +%s) - start_ts - SCAN_WAIT_SECONDS ))
-    [ "$SCAN_SECONDS" -lt 0 ] && SCAN_SECONDS=0
+    SCAN_SECONDS=$(( $(date +%s) - start_ts ))
+    SCAN_CHECKED="$SCAN_MEDIA"
+    SCAN_ACTIVE=0
 }
 
 # shellcheck disable=SC2120
@@ -2142,92 +2911,121 @@ do_watch() {
     echo -e "${CYAN}==========================================================${NC}"
 
     # Give users a moment to review the startup summary before backup begins.
-    sleep 3
+    sleep "${GU_STARTUP_DELAY:-3}"
+
+    if ! pool_init_gotohp; then
+        echo -e "${RED}[ERROR] gotohp-cli binary missing or failed its integrity check.${NC}" >&2
+        exit 1
+    fi
+    find_supports_printf || true
+    pool_run_dir
+    # File events from the real-time watcher arrive through a FIFO, which the upload loop
+    # waits on between ticks (kept open read-write so it never reports end-of-file)
+    if mkfifo "$RUN_DIR/events" 2>/dev/null && exec 7<>"$RUN_DIR/events"; then
+        EVENT_FD_OPEN=1
+    fi
+    panel_init
+    echo "$$" > "$PID_FILE"
 
     local watcher_pid=""
     cleanup() {
         trap - SIGINT SIGTERM EXIT
+        panel_clear
         echo ""
         echo "Stopping watcher..."
-        rm -f "$PID_FILE" 2>/dev/null || true
         if [ -n "${watcher_pid:-}" ]; then
             kill_tree "$watcher_pid" TERM
         fi
-        upload_pool_stop
-        if [ -n "${CURRENT_UPLOAD_PID:-}" ]; then
-            kill_tree "$CURRENT_UPLOAD_PID" KILL
-        fi
-        if [ -n "${CURRENT_UPLOAD_TMP:-}" ] && [ -f "$CURRENT_UPLOAD_TMP" ]; then
-            rm -f "$CURRENT_UPLOAD_TMP" 2>/dev/null || true
-        fi
+        pool_stop_all
         if [ "$OS" = "Darwin" ]; then
             pkill -f "fswatch.*$SCRIPT_DIR" 2>/dev/null || true
         else
             pkill -f "inotifywait.*${watch_dirs[0]}" 2>/dev/null || true
         fi
+        WATCHER_PHASE="stopped"
+        write_watcher_state force
+        write_log "Watcher stopped cleanly." "INFO" >/dev/null
+        rm -f "$PID_FILE" 2>/dev/null || true
+        [ -n "$RUN_DIR" ] && rm -rf "$RUN_DIR" 2>/dev/null
         exit 0
     }
     trap cleanup SIGINT SIGTERM EXIT
 
-    # Slots left behind by a previous run that was killed
-    upload_slots_reclaim all
-    find_supports_printf || true
+    iso_now
+    WATCHER_STARTED_AT="$ISO_NOW"
+    WATCHER_PHASE="scanning"
+    write_watcher_state force
 
-    # Phase 1: Startup Scan
-    echo -e "${CYAN}[Phase 1] Scanning for unrecorded files...${NC}"
-    run_media_scan startup "${watch_dirs[@]+"${watch_dirs[@]}"}"
-    local file_count="$SCAN_NEW"
-    echo -e "${GRAY}[Phase 1] Checked $SCAN_MEDIA media file(s) in ${SCAN_SECONDS}s ($SCAN_HASHED hashed, $file_count new).${NC}"
-
-    # Flush any pending files from retry queue
+    # Phase 1: pending retries go first, then the startup scan; uploads start while it runs
+    say "${CYAN}[Phase 1] Scanning for unrecorded files...${NC}"
+    SCAN_ACTIVE=1
     flush_retry_queue
-    upload_pool_wait
+    run_media_scan startup "${watch_dirs[@]+"${watch_dirs[@]}"}"
+    local failed_note=""
+    [ "$SCAN_FAILED" -gt 0 ] && failed_note=", $SCAN_FAILED skipped after earlier permanent failures"
+    write_log "Startup scan: $SCAN_MEDIA media file(s) checked in ${SCAN_SECONDS}s ($SCAN_HASHED hashed), $SCAN_NEW new$failed_note."
 
-    if [ "$file_count" -eq 0 ]; then
-        echo -e "${GREEN}[Phase 1] [OK] Everything backed up - zero new files.${NC}"
+    if [ "$SCAN_NEW" -eq 0 ] && ! pool_busy; then
+        say "${GREEN}[Phase 1] [OK] Everything backed up - zero new files.${NC}"
     else
-        echo -e "${GREEN}[Phase 1] [OK] Startup sync complete ($file_count file(s)).${NC}"
+        WATCHER_PHASE="syncing"
+        write_watcher_state force
+        pool_drain
+        panel_clear
+        local parts skipped
+        fmt_bytes "$ST_UPLOADED_BYTES"
+        parts="$ST_UPLOADED uploaded ($FMT_BYTES)"
+        [ "$ST_ALREADY" -gt 0 ] && parts="$parts, $ST_ALREADY already in your library"
+        [ "$ST_FAILED" -gt 0 ] && parts="$parts, $ST_FAILED failed (see status)"
+        skipped=$((ST_QUEUED_FILES - ST_UPLOADED - ST_ALREADY - ST_FAILED))
+        [ "$skipped" -gt 0 ] && parts="$parts, $skipped skipped (duplicates, moved or still in use)"
+        say "${GREEN}[Phase 1] [OK] Startup sync complete: $parts.${NC}"
+        write_log "Startup sync: $parts." "INFO" >/dev/null
     fi
 
-    # Phase 2: Real-time Watcher
-    echo "$$" > "$PID_FILE"
+    # Phase 2: Real-time Watcher (events go to the upload loop through the FIFO)
+    WATCHER_PHASE="watching"
+    write_watcher_state force
+    local fifo="$RUN_DIR/events"
     if [ "$OS" = "Darwin" ]; then
-        echo ""
-        echo -e "${YELLOW}[Phase 2] Real-time watcher active (fswatch).${NC}"
-        echo "  Waiting for new media... Press Ctrl+C to stop."
-
+        say ""
+        say "${YELLOW}[Phase 2] Real-time watcher active (fswatch).${NC}"
+        say "  Waiting for new media... Press Ctrl+C to stop."
         fswatch -r -e "/\\." "${watch_dirs[@]+"${watch_dirs[@]}"}" 2>/dev/null | while IFS= read -r new_path; do
-            request_upload "$new_path"
-        done &
+            printf '%s\n' "$new_path"
+        done > "$fifo" &
         watcher_pid=$!
     else
-        echo ""
-        echo -e "${YELLOW}[Phase 2] Real-time watcher active (inotifywait).${NC}"
-        echo "  Waiting for new media... Press Ctrl+C to stop."
-
+        say ""
+        say "${YELLOW}[Phase 2] Real-time watcher active (inotifywait).${NC}"
+        say "  Waiting for new media... Press Ctrl+C to stop."
         inotifywait -m -r -e close_write,moved_to,create --format '%w%f' "${watch_dirs[@]+"${watch_dirs[@]}"}" 2>/dev/null | while IFS= read -r new_path; do
-            request_upload "$new_path"
-        done &
+            printf '%s\n' "$new_path"
+        done > "$fifo" &
         watcher_pid=$!
     fi
 
-    # Phase 2: periodic retry queue processor (every 30s) and safety sweep (every 15m / 900s).
+    # Upload loop with the retry queue every 30s and a safety sweep every 15 minutes.
     # The startup scan just ran, so the first sweep is due 15 minutes from now.
-    local last_sweep
+    local last_sweep last_retry now
     last_sweep=$(date +%s)
+    last_retry="$last_sweep"
     while kill -0 "$watcher_pid" 2>/dev/null; do
-        sleep 30
-        upload_pool_reap
-        local now
-        now=$(date +%s)
-
-        # Flush retry queue every 30s
-        flush_retry_queue
-
-        # Safety sweep for missed files every 900s (15 minutes)
+        pool_wait_event
+        pool_tick
+        now_ms
+        now=$((NOW_MS / 1000))
+        if [ $((now - last_retry)) -ge 30 ]; then
+            last_retry="$now"
+            flush_retry_queue
+        fi
         if [ $((now - last_sweep)) -ge 900 ]; then
-            last_sweep=$now
+            last_sweep="$now"
+            WATCHER_PHASE="sweeping"
+            write_watcher_state force
             run_media_scan sweep "${watch_dirs[@]+"${watch_dirs[@]}"}"
+            WATCHER_PHASE="watching"
+            write_watcher_state force
         fi
     done
 }
@@ -2280,6 +3078,156 @@ do_creds() {
 # ---------------------------------------------------------------------
 # APPLICATION UPDATER (SEC-PRESERVE-CONFIGS)
 # ---------------------------------------------------------------------
+# Git checkout: only clean fast-forwards. Never stashes, rebases or overwrites local work.
+update_via_git() {
+    local branch dirty local_rev remote_rev
+    branch="$(git -C "$SCRIPT_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null)"
+    if [ -z "$branch" ] || [ "$branch" = "HEAD" ]; then
+        branch="main"
+    fi
+    dirty="$(git -C "$SCRIPT_DIR" status --porcelain --untracked-files=no 2>/dev/null)"
+    if [ -n "$dirty" ]; then
+        echo -e "${RED}      [!] Local changes to tracked files were found. Commit or discard them, then update again.${NC}"
+        return 1
+    fi
+    if ! git -C "$SCRIPT_DIR" fetch origin "$branch" >/dev/null 2>&1; then
+        echo -e "${RED}      [!] Could not fetch branch '$branch' from origin.${NC}"
+        return 1
+    fi
+    local_rev="$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null)"
+    remote_rev="$(git -C "$SCRIPT_DIR" rev-parse "origin/$branch" 2>/dev/null)"
+    if [ -z "$remote_rev" ]; then
+        echo -e "${RED}      [!] Could not fetch branch '$branch' from origin.${NC}"
+        return 1
+    fi
+    if [ "$local_rev" = "$remote_rev" ]; then
+        echo -e "${GREEN}      [OK] Application is already up-to-date! Current commit: ${local_rev:0:7}${NC}"
+        return 0
+    fi
+    if git -C "$SCRIPT_DIR" merge-base --is-ancestor "$remote_rev" "$local_rev" 2>/dev/null; then
+        echo -e "${GREEN}      [OK] Local branch already contains origin/$branch (${remote_rev:0:7}); nothing to update.${NC}"
+        return 0
+    fi
+    if ! git -C "$SCRIPT_DIR" merge-base --is-ancestor "$local_rev" "$remote_rev" 2>/dev/null; then
+        echo -e "${RED}      [!] Local commits are not on origin/$branch; not updating automatically (no rebase).${NC}"
+        return 1
+    fi
+    echo -e "${CYAN}      New version found! Fast-forwarding $branch from ${local_rev:0:7} to ${remote_rev:0:7}...${NC}"
+    local out
+    if out="$(git -C "$SCRIPT_DIR" merge --ff-only "$remote_rev" 2>&1)"; then
+        echo -e "${GREEN}      [OK] Git update completed successfully!${NC}"
+        return 0
+    fi
+    echo -e "${RED}      [!] Fast-forward failed: $out${NC}"
+    return 1
+}
+
+# Standalone install: pins one immutable commit via the GitHub API, downloads every script
+# from that commit, validates all of them, then swaps them in together (rolled back on error).
+update_via_download() {
+    local backup_dir="$1"
+    local repo="${GU_UPDATE_REPO:-shishir0x/GoogleUnlimited}"
+    local api="${GU_UPDATE_API_BASE:-https://api.github.com}"
+    local raw="${GU_UPDATE_RAW_BASE:-https://raw.githubusercontent.com}"
+    local files=("google-unlimited.sh" "WatchAndUpload.ps1" "GoogleUnlimited.bat")
+    local version_file="$SCRIPT_DIR/.installed_commit"
+    if ! command -v curl >/dev/null 2>&1; then
+        echo -e "${RED}      [!] curl is required to update. Nothing was changed.${NC}"
+        return 1
+    fi
+    local meta sha date title
+    meta="$(curl -fsSL --max-time 15 -H "Accept: application/vnd.github+json" -H "User-Agent: GoogleUnlimited-Updater" \
+        "$api/repos/$repo/commits/main" 2>/dev/null)"
+    sha="$(printf '%s' "$meta" | grep -o '"sha": *"[0-9a-f]\{40\}"' | head -n1 | grep -o '[0-9a-f]\{40\}')"
+    if [ -z "$sha" ]; then
+        echo -e "${YELLOW}      [!] Update aborted, nothing was changed: could not read the latest commit from GitHub.${NC}"
+        return 1
+    fi
+    date="$(printf '%s' "$meta" | grep -o '"date": *"[^"]*"' | head -n1 | cut -d'"' -f4)"
+    title="$(printf '%s' "$meta" | grep -o '"message": *"[^"]*"' | head -n1 | cut -d'"' -f4 | sed 's/\\n.*//')"
+    echo -e "${CYAN}      Latest commit: ${sha:0:7} ($date) $title${NC}"
+
+    local installed=""
+    [ -f "$version_file" ] && installed="$(tr -d '[:space:]' < "$version_file")"
+    if [ "$installed" = "$sha" ]; then
+        echo -e "${GREEN}      [OK] Application is already up-to-date!${NC}"
+        return 0
+    fi
+    if [ -t 0 ] && [ -t 1 ]; then
+        echo -e "${GRAY}      Review: https://github.com/$repo/commit/$sha${NC}"
+        local answer=""
+        read -rp "      Install this version? [y/N] " answer
+        case "$answer" in
+            [yY]|[yY][eE][sS]) ;;
+            *) echo -e "${YELLOW}      Update cancelled.${NC}"; return 1 ;;
+        esac
+    fi
+
+    local stage f size
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/gotohp_update_stage_XXXXXX")" || return 1
+    for f in "${files[@]}"; do
+        if ! curl -fsSL --max-time 30 -o "$stage/$f" "$raw/$repo/$sha/$f" 2>/dev/null; then
+            echo -e "${YELLOW}      [!] Update aborted, nothing was changed: could not download $f.${NC}"
+            rm -rf "$stage"; return 1
+        fi
+        size="$(wc -c < "$stage/$f" | tr -d ' ')"
+        local problem=""
+        if [ "$size" -lt 100 ]; then
+            problem="$f is unexpectedly small ($size bytes)"
+        else
+            case "$f" in
+                *.sh)
+                    if [ "$(head -c 2 "$stage/$f")" != "#!" ]; then
+                        problem="$f does not look like a shell script"
+                    elif ! bash -n "$stage/$f" 2>/dev/null; then
+                        problem="$f has shell syntax errors"
+                    fi
+                    ;;
+                *.bat)
+                    head -n 5 "$stage/$f" | tr -d '\r' | grep -qi '^[[:space:]]*@echo off' || problem="$f does not look like the launcher script"
+                    ;;
+                *.ps1)
+                    if head -c 200 "$stage/$f" | grep -qi '<html\|<!doctype'; then
+                        problem="$f does not look like a PowerShell script"
+                    fi
+                    ;;
+            esac
+        fi
+        if [ -n "$problem" ]; then
+            echo -e "${YELLOW}      [!] Update aborted, nothing was changed: $problem.${NC}"
+            rm -rf "$stage"; return 1
+        fi
+    done
+
+    # All files validated: back up the current scripts, then swap them in together
+    mkdir -p "$backup_dir/scripts"
+    for f in "${files[@]}"; do
+        [ -f "$SCRIPT_DIR/$f" ] && cp -p "$SCRIPT_DIR/$f" "$backup_dir/scripts/$f"
+    done
+    local failed=0
+    for f in "${files[@]}"; do
+        if cp "$stage/$f" "$SCRIPT_DIR/$f.new" && mv -f "$SCRIPT_DIR/$f.new" "$SCRIPT_DIR/$f"; then
+            echo -e "${GREEN}      [OK] Updated $f${NC}"
+        else
+            failed=1
+            break
+        fi
+    done
+    if [ "$failed" -eq 1 ]; then
+        echo -e "${RED}      [!] Install failed, restoring previous scripts.${NC}"
+        for f in "${files[@]}"; do
+            rm -f "$SCRIPT_DIR/$f.new" 2>/dev/null
+            [ -f "$backup_dir/scripts/$f" ] && cp -p "$backup_dir/scripts/$f" "$SCRIPT_DIR/$f"
+        done
+        rm -rf "$stage"
+        return 1
+    fi
+    chmod 755 "$SCRIPT_DIR/google-unlimited.sh" 2>/dev/null || true
+    printf '%s\n' "$sha" > "$version_file"
+    rm -rf "$stage"
+    return 0
+}
+
 do_update() {
     echo -e "${CYAN}==========================================================${NC}"
     echo -e "${GREEN}  *  GoogleUnlimited - Application Updater ($OS)${NC}"
@@ -2301,57 +3249,14 @@ do_update() {
     done
     echo -e "${GREEN}      [OK] Backed up $backed_up configuration/database file(s) to safe temp storage.${NC}"
 
-    # 2. Update via Git if available, or direct raw download
+    # 2. Update via Git if available, or one pinned commit downloaded from GitHub
     local update_succeeded=0
-    if [ -d "$SCRIPT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+    if [ -e "$SCRIPT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
         echo -e "${YELLOW}[2/3] Checking for updates via Git...${NC}"
-        cd "$SCRIPT_DIR" || exit 1
-        local stash_out
-        stash_out=$(git stash 2>&1 || true)
-        local current_branch
-        current_branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
-        [ -z "$current_branch" ] || [ "$current_branch" = "HEAD" ] && current_branch="main"
-
-        git fetch origin "$current_branch" 2>/dev/null || true
-        
-        local local_rev remote_rev
-        local_rev=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
-        remote_rev=$(git rev-parse "origin/$current_branch" 2>/dev/null || echo "unknown")
-
-        if [ "$local_rev" != "unknown" ] && [ "$local_rev" = "$remote_rev" ]; then
-            echo -e "${GREEN}      [OK] Application is already up-to-date! Current commit: ${local_rev:0:7}${NC}"
-            update_succeeded=1
-        else
-            echo -e "${CYAN}      New version found! Updating branch $current_branch from ${local_rev:0:7} to ${remote_rev:0:7}...${NC}"
-            if git pull --ff-only origin "$current_branch" 2>/dev/null || git pull --rebase origin "$current_branch" 2>/dev/null; then
-                echo -e "${GREEN}      [OK] Git update completed successfully!${NC}"
-                update_succeeded=1
-            else
-                echo -e "${RED}      [!] Git pull encountered an issue. Check repository status.${NC}"
-            fi
-        fi
-        if [[ "$stash_out" =~ "Saved working directory" ]]; then
-            git stash pop 2>/dev/null || true
-        fi
+        update_via_git && update_succeeded=1
     else
-        echo -e "${YELLOW}[2/3] Standalone mode. Fetching latest scripts from GitHub...${NC}"
-        local script_files=("google-unlimited.sh" "WatchAndUpload.ps1" "GoogleUnlimited.bat")
-        local base_url="https://raw.githubusercontent.com/shishir0x/GoogleUnlimited/main"
-        local dl_success=1
-        for sf in "${script_files[@]}"; do
-            if command -v curl >/dev/null 2>&1; then
-                if curl -fsSL "$base_url/$sf" -o "$SCRIPT_DIR/$sf.new"; then
-                    mv "$SCRIPT_DIR/$sf.new" "$SCRIPT_DIR/$sf"
-                    echo -e "${GREEN}      [OK] Updated $sf${NC}"
-                else
-                    rm -f "$SCRIPT_DIR/$sf.new" 2>/dev/null || true
-                    dl_success=0
-                fi
-            fi
-        done
-        if [ "$dl_success" -eq 1 ]; then
-            update_succeeded=1
-        fi
+        echo -e "${YELLOW}[2/3] Standalone mode (non-git). Checking the latest published commit...${NC}"
+        update_via_download "$backup_dir" && update_succeeded=1
     fi
 
     # 3. Ensure permissions and restore configs if necessary
