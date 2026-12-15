@@ -469,7 +469,20 @@ CREATE TABLE uploads (
     uploaded_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
     file_name    TEXT,
     file_size    INTEGER,
-    content_hash TEXT
+    content_hash TEXT,
+    -- File's last-modified time when uploaded, in .NET UTC ticks (100 ns since 0001-01-01),
+    -- written by both scripts. Scans skip files whose path, size and timestamp still match.
+    last_write_ticks INTEGER
+);
+
+-- Files that failed 3 times or that gotohp refused (Windows script only);
+-- skipped until the file's size or timestamp changes
+CREATE TABLE failed_uploads (
+    path             TEXT PRIMARY KEY,
+    file_size        INTEGER,
+    last_write_ticks INTEGER,
+    reason           TEXT,
+    failed_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
 -- Tracks files pending retry
