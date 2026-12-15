@@ -28,3 +28,4 @@ $RECYCLE.BIN/
 
 # IDE Settings
 .vscode/
+.installed_commit

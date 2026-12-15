@@ -45,7 +45,7 @@ $hasStartupDuplicateCheck = $scriptContent -match 'Invoke-MediaScan\s+-Dirs\s+\$
 Assert-Condition "Startup scan filters out already uploaded files to prevent redundant passes" $hasStartupDuplicateCheck
 
 # Check scanner falls back to the full duplicate check when the DB is unavailable
-$hasScanFallback = $scriptContent -match '"check"\s*\{\s*if\s*\(\$Force\s*-or\s*-not\s*\(Test-IsDuplicateUpload\s*\$item\.Path\)\)'
+$hasScanFallback = $scriptContent -match '"check"\s*\{\s*if\s*\(\$Force\s*-or\s*\(-not\s*\(Test-IsDuplicateUpload\s*\$item\.Path\)'
 Assert-Condition "Scanner falls back to Test-IsDuplicateUpload when it cannot read the database" $hasScanFallback
 
 # Check Garbage Collection hint is present after sweep
@@ -68,24 +68,58 @@ Assert-Condition "WatchAndUpload.ps1 defines Update-Application function" $hasUp
 $hasConfigProtection = $scriptContent -match '\$protectedFiles\s*=\s*@\("gotohp\.config"'
 Assert-Condition "Update-Application explicitly protects gotohp.config, watch_dirs.txt, gphotos.db" $hasConfigProtection
 
-# Test running -UpdateApp in child process
-$psExe = if (Get-Command pwsh -ErrorAction SilentlyContinue) { "pwsh" } else { "powershell.exe" }
-$psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $psExe
-$psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$watchScript`" -UpdateApp"
-$psi.RedirectStandardOutput = $true
-$psi.RedirectStandardError = $true
-$psi.UseShellExecute = $false
-$psi.CreateNoWindow = $true
+# Test running -UpdateApp in a child process, inside a throwaway clone so the real
+# working copy is never fetched, merged or otherwise touched by the updater
+function Invoke-UpdateInClone([string]$cloneDir) {
+    $psExe = if (Get-Command pwsh -ErrorAction SilentlyContinue) { "pwsh" } else { "powershell.exe" }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $psExe
+    $psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $cloneDir 'WatchAndUpload.ps1')`" -UpdateApp"
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $out = $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $proc.ExitCode; Out = $out; Err = $errTask.Result }
+}
 
-$proc = [System.Diagnostics.Process]::Start($psi)
-$out = $proc.StandardOutput.ReadToEnd()
-$err = $proc.StandardError.ReadToEnd()
-$proc.WaitForExit()
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $cloneDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gu_update_clone_" + [guid]::NewGuid().ToString("N"))
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & git clone --quiet --no-hardlinks $repoRoot $cloneDir 2>$null
+        # Test the working-tree version of the script, committed inside the clone only
+        Copy-Item -LiteralPath $watchScript -Destination (Join-Path $cloneDir "WatchAndUpload.ps1") -Force
+        & git -C $cloneDir -c user.name=test -c user.email=test@example.invalid commit --quiet -am "test: working tree script" 2>$null | Out-Null
 
-Assert-Condition "-UpdateApp exits with code 0" ($proc.ExitCode -eq 0) "Exit code: $($proc.ExitCode), Error: $err"
-Assert-Condition "-UpdateApp output mentions updater header" ($out -match "Google Unlimited Photos - Application Updater")
-Assert-Condition "-UpdateApp output reports configurations preserved" ($out -match "Configuration.*preserved")
+        $r = Invoke-UpdateInClone $cloneDir
+        Assert-Condition "-UpdateApp exits with code 0" ($r.ExitCode -eq 0) "Exit code: $($r.ExitCode), Error: $($r.Err)"
+        Assert-Condition "-UpdateApp output mentions updater header" ($r.Out -match "Google Unlimited Photos - Application Updater")
+        Assert-Condition "-UpdateApp output reports configurations preserved" ($r.Out -match "Configuration.*preserved") $r.Out
+
+        # Local edits to tracked files must block the update instead of being stashed
+        Add-Content -LiteralPath (Join-Path $cloneDir "README.md") -Value "local edit"
+        $r2 = Invoke-UpdateInClone $cloneDir
+        Assert-Condition "-UpdateApp refuses to update over local changes" ($r2.Out -match "Local changes to tracked files") $r2.Out
+        $stillThere = (Get-Content -LiteralPath (Join-Path $cloneDir "README.md") -Raw) -match "local edit"
+        $stashList = ((& git -C $cloneDir stash list) | Out-String).Trim()
+        Assert-Condition "Local changes are left in place (no stash)" ($stillThere -and -not $stashList) "stash: $stashList"
+    } finally {
+        $ErrorActionPreference = $prevEap
+        Remove-Item -LiteralPath $cloneDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+} else {
+    Write-Host "  [SKIP] git not available: -UpdateApp run test skipped" -ForegroundColor Gray
+}
+
+$hasNoStash = $scriptContent -notmatch '& git stash'
+Assert-Condition "Updater never stashes local changes" $hasNoStash
+$hasShaPin = $scriptContent -match 'raw\.githubusercontent\.com/\$repo/\$sha/'
+Assert-Condition "Standalone updater downloads from a pinned commit" $hasShaPin
 
 # Verify GoogleUnlimited.bat has option 11 and update arg
 $batContent = [System.IO.File]::ReadAllText($batScript)

@@ -42,6 +42,7 @@ function Write-Log([string]$msg, [string]$level = "INFO") { $script:logs.Add("$l
 $script:dualSaved = New-Object 'System.Collections.Generic.List[string]'
 function Save-Upload { param($path, $mediaKey, $fileName, $fileSize, $contentHash, $lastWriteTicks) $script:dualSaved.Add($path); return $true }
 function Test-IsDuplicateUpload([string]$p) { return $false }
+function Test-IsPermanentlyFailed([string]$p) { return $false }
 
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("gu_scan_test_" + [guid]::NewGuid().ToString("N"))
 $otherRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("gu_scan_other_" + [guid]::NewGuid().ToString("N"))
@@ -72,6 +73,7 @@ try {
     Invoke-SqliteQuery -DataSource $script:DB -Query @"
 PRAGMA journal_mode=WAL;
 CREATE TABLE uploads (path TEXT PRIMARY KEY, media_key TEXT, uploaded_at TEXT, file_name TEXT, file_size INTEGER, content_hash TEXT, last_write_ticks INTEGER);
+CREATE TABLE failed_uploads (path TEXT PRIMARY KEY, file_size INTEGER, last_write_ticks INTEGER, reason TEXT, failed_at TEXT);
 "@ | Out-Null
     $ins = "INSERT INTO uploads(path, media_key, file_name, file_size, content_hash, last_write_ticks) VALUES(@p,'k',@n,@s,@h,@t)"
     Invoke-SqliteQuery -DataSource $script:DB -Query $ins -SqlParameters @{ p = $sameJpg.FullName; n = $sameJpg.Name; s = $sameJpg.Length; h = "deadbeef"; t = $sameJpg.LastWriteTimeUtc.Ticks } | Out-Null
@@ -111,6 +113,17 @@ CREATE TABLE uploads (path TEXT PRIMARY KEY, media_key TEXT, uploaded_at TEXT, f
     $found.Clear()
     $summary2 = Invoke-MediaScan -Dirs @($tempRoot) -Force $false -OnNewFile { param($item) $found.Add($item.Path) } -OnIdle $null
     Assert-Condition "Backfilled file is no longer hashed" ($summary2.Hashed -eq 2) "Hashed=$($summary2.Hashed)"
+
+    Write-Host "`nTest Set 2b: Permanently failed files" -ForegroundColor Yellow
+    Invoke-SqliteQuery -DataSource $script:DB -Query "INSERT INTO failed_uploads(path, file_size, last_write_ticks, reason) VALUES(@p,@s,@t,'refused')" `
+        -SqlParameters @{ p = $newJpg.FullName; s = $newJpg.Length; t = $newJpg.LastWriteTimeUtc.Ticks } | Out-Null
+    $found.Clear()
+    $summary3 = Invoke-MediaScan -Dirs @($tempRoot) -Force $false -OnNewFile { param($item) $found.Add($item.Path) } -OnIdle $null
+    Assert-Condition "Unchanged permanently failed file is skipped" (-not ($found -contains $newJpg.FullName) -and $summary3.Failed -eq 1) "Failed=$($summary3.Failed)"
+    [System.IO.File]::SetLastWriteTimeUtc($newJpg.FullName, [DateTime]::UtcNow.AddMinutes(-1))
+    $found.Clear()
+    $null = Invoke-MediaScan -Dirs @($tempRoot) -Force $false -OnNewFile { param($item) $found.Add($item.Path) } -OnIdle $null
+    Assert-Condition "Failed file is retried once it changes" ($found -contains $newJpg.FullName)
 
     Write-Host "`nTest Set 3: ForceResync" -ForegroundColor Yellow
     $found.Clear()

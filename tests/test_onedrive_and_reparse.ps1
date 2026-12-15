@@ -115,7 +115,12 @@ try {
     if ($hasOneDrive) {
         $oneDriveInfo = New-Object System.IO.DirectoryInfo($oneDrivePath)
         $isReparse = [bool]($oneDriveInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint)
-        Assert-Condition ($isReparse -eq $true) "OneDrive directory possesses ReparsePoint attribute"
+        if ($isReparse) {
+            Write-Host "  [INFO] OneDrive directory possesses ReparsePoint attribute (Files On-Demand)" -ForegroundColor Gray
+        } else {
+            # Depends on the machine's OneDrive setup (Files On-Demand off or folder not synced): not a failure
+            Write-Host "  [SKIP] OneDrive directory is not a reparse point on this host" -ForegroundColor Gray
+        }
         Assert-Condition (-not (Test-IsSymlinkOrJunction $oneDriveInfo)) "OneDrive directory is NOT falsely blocked as a symlink/junction"
 
         # Check existing OneDrive files/folders

@@ -202,81 +202,132 @@ function Update-Application {
         Write-Host "[2/3] Checking for updates via Git..." -ForegroundColor Yellow
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        $stashed = $false
         try {
             Push-Location $script:BASE
             $currentBranch = ((& git rev-parse --abbrev-ref HEAD 2>$null) | Out-String).Trim()
             if (-not $currentBranch -or $currentBranch -eq "HEAD") { $currentBranch = "main" }
 
-            # Stash any local uncommitted script modifications
-            $stashOutput = ((& git stash 2>$null) | Out-String)
-            if ($stashOutput -match "Saved working directory") {
-                $stashed = $true
-            }
-
-            $null = (& git fetch origin $currentBranch 2>$null)
-            
-            $localRev = ((& git rev-parse HEAD 2>$null) | Out-String).Trim()
-            $remoteRev = ((& git rev-parse "origin/$currentBranch" 2>$null) | Out-String).Trim()
-
-            if ($localRev -and $remoteRev -and ($localRev -eq $remoteRev)) {
-                $shortRev = if ($localRev.Length -ge 7) { $localRev.Substring(0, 7) } else { $localRev }
-                Write-Host "      [OK] Application is already up-to-date! Current commit: $shortRev" -ForegroundColor Green
-                $updateSucceeded = $true
+            # Never stash, rebase or overwrite local work: only clean fast-forwards are applied
+            $dirty = ((& git status --porcelain --untracked-files=no 2>$null) | Out-String).Trim()
+            if ($dirty) {
+                Write-Host "      [!] Local changes to tracked files were found. Commit or discard them, then update again." -ForegroundColor Red
             } else {
+                $null = (& git fetch origin $currentBranch 2>$null)
+                $fetchOk = ($LASTEXITCODE -eq 0)
+                $localRev = ((& git rev-parse HEAD 2>$null) | Out-String).Trim()
+                $remoteRev = ((& git rev-parse "origin/$currentBranch" 2>$null) | Out-String).Trim()
                 $shortLocal = if ($localRev.Length -ge 7) { $localRev.Substring(0, 7) } else { $localRev }
                 $shortRemote = if ($remoteRev.Length -ge 7) { $remoteRev.Substring(0, 7) } else { $remoteRev }
-                Write-Host "      New version found! Updating branch $currentBranch from $shortLocal to $shortRemote..." -ForegroundColor Cyan
-                $pullOutput = ((& git pull --ff-only origin $currentBranch 2>$null) | Out-String)
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Host "      Fast-forward failed, attempting rebase..." -ForegroundColor Yellow
-                    $pullOutput = ((& git pull --rebase origin $currentBranch 2>$null) | Out-String)
-                }
-                if ($LASTEXITCODE -eq 0) {
-                    Write-Host "      [OK] Git update completed successfully!" -ForegroundColor Green
+
+                if (-not $fetchOk -or -not $remoteRev) {
+                    Write-Host "      [!] Could not fetch branch '$currentBranch' from origin." -ForegroundColor Red
+                } elseif ($localRev -eq $remoteRev) {
+                    Write-Host "      [OK] Application is already up-to-date! Current commit: $shortLocal" -ForegroundColor Green
                     $updateSucceeded = $true
                 } else {
-                    Write-Host "      [!] Git pull encountered conflicts: $pullOutput" -ForegroundColor Red
+                    & git merge-base --is-ancestor $remoteRev $localRev 2>$null
+                    $localIsAhead = ($LASTEXITCODE -eq 0)
+                    & git merge-base --is-ancestor $localRev $remoteRev 2>$null
+                    $canFastForward = ($LASTEXITCODE -eq 0)
+                    if ($localIsAhead) {
+                        Write-Host "      [OK] Local branch already contains origin/$currentBranch ($shortRemote); nothing to update." -ForegroundColor Green
+                        $updateSucceeded = $true
+                    } elseif ($canFastForward) {
+                        Write-Host "      New version found! Fast-forwarding $currentBranch from $shortLocal to $shortRemote..." -ForegroundColor Cyan
+                        $mergeOutput = ((& git merge --ff-only $remoteRev 2>&1) | Out-String)
+                        if ($LASTEXITCODE -eq 0) {
+                            Write-Host "      [OK] Git update completed successfully!" -ForegroundColor Green
+                            $updateSucceeded = $true
+                        } else {
+                            Write-Host "      [!] Fast-forward failed: $mergeOutput" -ForegroundColor Red
+                        }
+                    } else {
+                        Write-Host "      [!] Local commits are not on origin/$currentBranch; not updating automatically (no rebase)." -ForegroundColor Red
+                    }
                 }
             }
         } catch {
             Write-Host "      [!] Git update error: $_" -ForegroundColor Red
         } finally {
-            if ($stashed) {
-                & git stash pop 2>$null | Out-Null
-            }
             if ((Get-Location).Path -ne $script:BASE) { Pop-Location }
             $ErrorActionPreference = $prevEap
         }
     }
 
     if (-not $updateSucceeded -and -not $hasGit) {
-        Write-Host "[2/3] Standalone mode (non-git). Fetching latest scripts from GitHub..." -ForegroundColor Yellow
+        Write-Host "[2/3] Standalone mode (non-git). Checking the latest published commit..." -ForegroundColor Yellow
+        $repo = "shishir0x/GoogleUnlimited"
         $scriptFiles = @("WatchAndUpload.ps1", "GoogleUnlimited.bat", "google-unlimited.sh")
-        $baseUrl = "https://raw.githubusercontent.com/shishir0x/GoogleUnlimited/main"
-        
-        $downloadSuccess = $true
-        foreach ($sfile in $scriptFiles) {
-            $url = "$baseUrl/$sfile"
-            $tempFile = Join-Path $script:BASE "$sfile.new"
-            $targetFile = Join-Path $script:BASE $sfile
-            try {
-                Invoke-WebRequest -Uri $url -OutFile $tempFile -UseBasicParsing -TimeoutSec 15
-                if ((Get-Item $tempFile).Length -gt 100) {
-                    Move-Item -LiteralPath $tempFile -Destination $targetFile -Force
-                    Write-Host "      [OK] Updated $sfile" -ForegroundColor Green
-                } else {
-                    Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
-                    $downloadSuccess = $false
+        $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gotohp_update_stage_" + [System.Guid]::NewGuid().ToString("N"))
+        try {
+            # Pin to one immutable commit so every file comes from the same, identifiable version
+            $commit = Invoke-RestMethod -Uri "https://api.github.com/repos/$repo/commits/main" `
+                -Headers @{ "User-Agent" = "GoogleUnlimited-Updater"; "Accept" = "application/vnd.github+json" } -TimeoutSec 15
+            $sha = [string]$commit.sha
+            if ($sha -notmatch '^[0-9a-f]{40}$') { throw "Unexpected commit id from GitHub: '$sha'" }
+            $title = ([string]$commit.commit.message -split "`n")[0]
+            Write-Host "      Latest commit: $($sha.Substring(0, 7)) ($($commit.commit.committer.date)) $title" -ForegroundColor Cyan
+
+            $versionFile = Join-Path $script:BASE ".installed_commit"
+            $installed = if ([System.IO.File]::Exists($versionFile)) { ([System.IO.File]::ReadAllText($versionFile)).Trim() } else { "" }
+            if ($installed -eq $sha) {
+                Write-Host "      [OK] Application is already up-to-date!" -ForegroundColor Green
+                $updateSucceeded = $true
+            } else {
+                $interactive = [Environment]::UserInteractive -and -not [Console]::IsInputRedirected
+                $proceed = $true
+                if ($interactive) {
+                    Write-Host "      Review: https://github.com/$repo/commit/$sha" -ForegroundColor Gray
+                    $answer = Read-Host "      Install this version? [y/N]"
+                    $proceed = $answer -match '^(y|yes)$'
                 }
-            } catch {
-                Write-Host "      [!] Could not update $sfile - $_" -ForegroundColor DarkYellow
-                $downloadSuccess = $false
-                if (Test-Path $tempFile) { Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue }
+                if (-not $proceed) {
+                    Write-Host "      Update cancelled." -ForegroundColor Yellow
+                } else {
+                    [System.IO.Directory]::CreateDirectory($stageDir) | Out-Null
+                    foreach ($sfile in $scriptFiles) {
+                        $staged = Join-Path $stageDir $sfile
+                        Invoke-WebRequest -Uri "https://raw.githubusercontent.com/$repo/$sha/$sfile" -OutFile $staged -UseBasicParsing -TimeoutSec 30
+                        $text = [System.IO.File]::ReadAllText($staged)
+                        if ($text.Length -lt 100) { throw "$sfile is unexpectedly small ($($text.Length) bytes)" }
+                        switch -Wildcard ($sfile) {
+                            "*.ps1" {
+                                $tok = $null; $perr = $null
+                                $null = [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$tok, [ref]$perr)
+                                if ($perr.Count -gt 0) { throw "$sfile has PowerShell syntax errors: $($perr[0].Message)" }
+                            }
+                            "*.bat" { if ($text -notmatch '(?i)^\s*@echo off') { throw "$sfile does not look like the launcher script" } }
+                            "*.sh"  { if (-not $text.StartsWith("#!")) { throw "$sfile does not look like a shell script" } }
+                        }
+                    }
+
+                    # All files validated: back up the current scripts, then swap them in together
+                    $scriptBackup = Join-Path $backupDir "scripts"
+                    [System.IO.Directory]::CreateDirectory($scriptBackup) | Out-Null
+                    foreach ($sfile in $scriptFiles) {
+                        $target = Join-Path $script:BASE $sfile
+                        if ([System.IO.File]::Exists($target)) { [System.IO.File]::Copy($target, (Join-Path $scriptBackup $sfile), $true) }
+                    }
+                    try {
+                        foreach ($sfile in $scriptFiles) {
+                            [System.IO.File]::Copy((Join-Path $stageDir $sfile), (Join-Path $script:BASE $sfile), $true)
+                            Write-Host "      [OK] Updated $sfile" -ForegroundColor Green
+                        }
+                        [System.IO.File]::WriteAllText($versionFile, $sha)
+                        $updateSucceeded = $true
+                    } catch {
+                        Write-Host "      [!] Install failed, restoring previous scripts: $_" -ForegroundColor Red
+                        foreach ($sfile in $scriptFiles) {
+                            $saved = Join-Path $scriptBackup $sfile
+                            if ([System.IO.File]::Exists($saved)) { [System.IO.File]::Copy($saved, (Join-Path $script:BASE $sfile), $true) }
+                        }
+                    }
+                }
             }
-        }
-        if ($downloadSuccess) {
-            $updateSucceeded = $true
+        } catch {
+            Write-Host "      [!] Update aborted, nothing was changed: $_" -ForegroundColor DarkYellow
+        } finally {
+            if ([System.IO.Directory]::Exists($stageDir)) { try { [System.IO.Directory]::Delete($stageDir, $true) } catch {} }
         }
     }
 
@@ -869,6 +920,10 @@ try {
     $script:activeUploads  = New-Object 'System.Collections.Generic.List[object]'
     $script:lastProgressRender = [DateTime]::MinValue
     $script:BAR_WIDTH = 14
+    $script:BATCH_MAX = 20                 # files per gotohp process when a backlog is queued
+    $script:BATCH_FILE_MAX_BYTES = 50MB    # larger files are always uploaded on their own
+    $script:READY_TIMEOUT_SECS = 90        # how long a growing/locked file may wait before going to the retry queue
+    $script:readyState = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     # Supported media extensions (photos, camera RAWs, and videos).
     # SVG and ICO are intentionally excluded: they are vector/icon assets, not photos.
@@ -894,6 +949,7 @@ try {
     $script:fileLookup     = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     $script:pathSize       = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)
     $script:pathHash       = New-Object 'System.Collections.Generic.Dictionary[string,string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $script:pathTicks      = New-Object 'System.Collections.Generic.Dictionary[string,long]' ([System.StringComparer]::OrdinalIgnoreCase)
     $script:retryMap       = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([System.StringComparer]::OrdinalIgnoreCase)
     $script:inFlight       = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
@@ -1141,6 +1197,47 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         try {
             Invoke-SqliteQuery -DataSource $script:DB -Query "ALTER TABLE uploads ADD COLUMN last_write_ticks INTEGER;" -ErrorAction SilentlyContinue | Out-Null
         } catch {}
+        # Files that failed repeatedly or that gotohp refused: skipped until their size or timestamp changes
+        try {
+            Invoke-SqliteQuery -DataSource $script:DB -Query @"
+CREATE TABLE IF NOT EXISTS failed_uploads (
+    path             TEXT PRIMARY KEY,
+    file_size        INTEGER,
+    last_write_ticks INTEGER,
+    reason           TEXT,
+    failed_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+"@ -ErrorAction SilentlyContinue | Out-Null
+        } catch {}
+    }
+
+    function Save-PermanentFailure([string]$path, [long]$fileSize, [long]$lastWriteTicks, [string]$reason) {
+        $hasMutex = $false
+        try {
+            $hasMutex = $script:dbMutex.WaitOne(3000)
+            if ($hasMutex) {
+                Invoke-SqliteQuery -DataSource $script:DB `
+                    -Query "INSERT OR REPLACE INTO failed_uploads(path, file_size, last_write_ticks, reason) VALUES(@p, @s, @t, @r)" `
+                    -SqlParameters @{ p = $path; s = $fileSize; t = $lastWriteTicks; r = $reason } -ErrorAction SilentlyContinue | Out-Null
+            }
+        } catch {} finally {
+            if ($hasMutex) { try { $script:dbMutex.ReleaseMutex() } catch {} }
+        }
+    }
+
+    # True when the file failed permanently and has not changed since
+    function Test-IsPermanentlyFailed([string]$path) {
+        try {
+            $row = Invoke-SqliteQuery -DataSource $script:DB `
+                -Query "SELECT file_size, last_write_ticks FROM failed_uploads WHERE path = @p LIMIT 1" `
+                -SqlParameters @{ p = $path } -ErrorAction SilentlyContinue
+            if (-not $row) { return $false }
+            $fi = New-Object System.IO.FileInfo($path)
+            if (-not $fi.Exists) { return $false }
+            return ([long]$row.file_size -eq $fi.Length) -and ([long]$row.last_write_ticks -eq $fi.LastWriteTimeUtc.Ticks)
+        } catch {
+            return $false
+        }
     }
 
     function Write-Log([string]$msg, [string]$level = "INFO") {
@@ -1171,7 +1268,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         }
     }
 
-    function Add-ToCache([string]$path, [long]$fileSize = 0, [string]$contentHash = "", [string]$fileName = "") {
+    function Add-ToCache([string]$path, [long]$fileSize = 0, [string]$contentHash = "", [string]$fileName = "", [long]$lastWriteTicks = 0) {
         if (-not $path) { return }
         if (-not $fileName) {
             $fileName = [System.IO.Path]::GetFileName($path)
@@ -1184,6 +1281,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                     $null = $script:history.Remove($evicted)
                     $null = $script:pathSize.Remove($evicted)
                     $null = $script:pathHash.Remove($evicted)
+                    $null = $script:pathTicks.Remove($evicted)
                 }
             }
             $script:history.Add($path) | Out-Null
@@ -1195,6 +1293,9 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         }
         if ($contentHash) {
             $script:pathHash[$path] = $contentHash
+        }
+        if ($lastWriteTicks -gt 0) {
+            $script:pathTicks[$path] = $lastWriteTicks
         }
         if ($fileName -and $fileSize -gt 0) {
             if ($script:fileLookup.Count -ge ($script:MAX_CACHE_SIZE * 2)) {
@@ -1210,13 +1311,14 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
 
         # Preload the most recent items into LRU cache (bounded by MAX_CACHE_SIZE)
         $rows = Invoke-SqliteQuery -DataSource $script:DB `
-            -Query "SELECT path, file_name, file_size, content_hash FROM uploads ORDER BY uploaded_at DESC LIMIT $($script:MAX_CACHE_SIZE)"
+            -Query "SELECT path, file_name, file_size, content_hash, last_write_ticks FROM uploads ORDER BY uploaded_at DESC LIMIT $($script:MAX_CACHE_SIZE)"
         foreach ($r in $rows) {
             if ($r.path) {
                 $fSize = if ($r.file_size) { [long]$r.file_size } else { 0 }
                 $fHash = if ($r.content_hash) { [string]$r.content_hash } else { "" }
                 $fName = if ($r.file_name) { [string]$r.file_name } else { "" }
-                Add-ToCache -path $r.path -fileSize $fSize -contentHash $fHash -fileName $fName
+                $fTicks = if ($r.last_write_ticks -and $r.last_write_ticks -isnot [System.DBNull]) { [long]$r.last_write_ticks } else { 0 }
+                Add-ToCache -path $r.path -fileSize $fSize -contentHash $fHash -fileName $fName -lastWriteTicks $fTicks
             }
         }
         Write-Log "Cache loaded: $($script:history.Count) recent uploaded files ($totalCount total in database)."
@@ -1268,6 +1370,9 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 Invoke-SqliteQuery -DataSource $script:DB `
                     -Query "DELETE FROM retry_queue WHERE path = @p" `
                     -SqlParameters @{ p = $path } -ErrorAction SilentlyContinue | Out-Null
+                Invoke-SqliteQuery -DataSource $script:DB `
+                    -Query "DELETE FROM failed_uploads WHERE path = @p" `
+                    -SqlParameters @{ p = $path } -ErrorAction SilentlyContinue | Out-Null
                 $saved = $true
             } else {
                 Write-Log "Database mutex timeout (3000ms) saving upload for $fileName." "ERROR"
@@ -1281,7 +1386,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         }
 
         if ($saved) {
-            Add-ToCache -path $path -fileSize $fileSize -contentHash $contentHash -fileName $fileName
+            Add-ToCache -path $path -fileSize $fileSize -contentHash $contentHash -fileName $fileName -lastWriteTicks $lastWriteTicks
             $null = $script:retryMap.Remove($path)
             return $true
         } else {
@@ -1327,66 +1432,6 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
     # -----------------------------------------------------------------
     # 7. FILE READINESS, DEDUPLICATION & UPLOAD ENGINE
     # -----------------------------------------------------------------
-    function Wait-ForFileReady([string]$path) {
-        if (-not [System.IO.File]::Exists($path)) { return "NOT_FOUND" }
-
-        $lastSize = -1
-
-        # Fast path: a non-empty file untouched for 10s+ is not being written, so skip the
-        # size-stabilisation sleep (saves >= 2s per file during startup sync of existing files)
-        try {
-            $settled = New-Object System.IO.FileInfo($path)
-            if ($settled.Length -gt 0 -and ([DateTime]::UtcNow - $settled.LastWriteTimeUtc).TotalSeconds -ge 10) {
-                $lastSize = $settled.Length
-            }
-        } catch {}
-
-        for ($i = 0; $i -lt 30; $i++) {
-            try {
-                if (-not [System.IO.File]::Exists($path)) { return "NOT_FOUND" }
-                $info = New-Object System.IO.FileInfo($path)
-
-                if ($info.Length -le 0) {
-                    Start-Sleep -Seconds 1
-                    continue
-                }
-
-                if ($info.Length -ne $lastSize) {
-                    $lastSize = $info.Length
-                    $wait = if ($info.Length -ge 50MB) { 4 } else { 2 }
-                    Start-Sleep -Seconds $wait
-                    continue
-                }
-
-                # Verify write-exclusivity so active recordings (OBS, Game Bar) are not uploaded mid-recording
-                try {
-                    $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-                    $fs.Close()
-                    $fs.Dispose()
-                    return "READY"
-                } catch {
-                    try {
-                        $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
-                        $fs.Close()
-                        $fs.Dispose()
-                        return "READY"
-                    } catch {
-                        try {
-                            # Fallback for cloud-synced files (OneDrive, iCloud) where sync engine holds shared read lock
-                            $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-                            $fs.Close()
-                            $fs.Dispose()
-                            return "READY"
-                        } catch {}
-                    }
-                }
-            } catch {
-                Start-Sleep -Seconds 2
-            }
-        }
-        return "LOCKED_OR_GROWING"
-    }
-
     function Test-IsDuplicateUpload([string]$filePath) {
         # 1. Fast in-memory LRU cache check
         if ($script:history.Contains($filePath)) {
@@ -1397,8 +1442,14 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                         $null = $script:history.Remove($filePath)
                         $null = $script:pathSize.Remove($filePath)
                         $null = $script:pathHash.Remove($filePath)
+                        $null = $script:pathTicks.Remove($filePath)
                         return $false
                     }
+                }
+                # Unchanged since upload (same last-write time): no need to re-hash on every watcher event
+                $cachedTicks = 0
+                if ($script:pathTicks.TryGetValue($filePath, [ref]$cachedTicks) -and $cachedTicks -eq $fiCheck.LastWriteTimeUtc.Ticks) {
+                    return $true
                 }
                 if ($script:pathHash.ContainsKey($filePath) -and -not [string]::IsNullOrEmpty($script:pathHash[$filePath])) {
                     $curHash = Get-FileHashSafe $filePath
@@ -1406,8 +1457,11 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                         $null = $script:history.Remove($filePath)
                         $null = $script:pathSize.Remove($filePath)
                         $null = $script:pathHash.Remove($filePath)
+                        $null = $script:pathTicks.Remove($filePath)
                         return $false
                     }
+                    # Same content: remember the timestamp so later events skip hashing
+                    if ($curHash) { $script:pathTicks[$filePath] = $fiCheck.LastWriteTimeUtc.Ticks }
                 }
             }
             return $true
@@ -1420,15 +1474,20 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
 
         # 2. Database check for exact path (indexed PRIMARY KEY lookup on cache miss)
         $exactDb = Invoke-SqliteQuery -DataSource $script:DB `
-            -Query "SELECT file_size, content_hash FROM uploads WHERE path = @p LIMIT 1" `
+            -Query "SELECT file_size, content_hash, last_write_ticks FROM uploads WHERE path = @p LIMIT 1" `
             -SqlParameters @{ p = $filePath } -ErrorAction SilentlyContinue
 
         if ($exactDb) {
             $prevSize = if ($exactDb.file_size) { [long]$exactDb.file_size } else { 0 }
             $prevHash = if ($exactDb.content_hash) { [string]$exactDb.content_hash } else { "" }
+            $prevTicks = if ($exactDb.last_write_ticks -and $exactDb.last_write_ticks -isnot [System.DBNull]) { [long]$exactDb.last_write_ticks } else { 0 }
 
             if ($prevSize -gt 0 -and $len -gt 0 -and $prevSize -ne $len) {
                 return $false
+            }
+            if ($prevTicks -gt 0 -and $prevTicks -eq $fi.LastWriteTimeUtc.Ticks) {
+                Add-ToCache -path $filePath -fileSize $len -contentHash $prevHash -fileName $name -lastWriteTicks $prevTicks
+                return $true
             }
             if ($prevHash) {
                 $curHash = Get-FileHashSafe $filePath
@@ -1437,7 +1496,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 }
             }
             # Cache the verified path in LRU cache so subsequent sweeps hit memory
-            Add-ToCache -path $filePath -fileSize $len -contentHash $prevHash -fileName $name
+            Add-ToCache -path $filePath -fileSize $len -contentHash $prevHash -fileName $name -lastWriteTicks $fi.LastWriteTimeUtc.Ticks
             return $true
         }
 
@@ -1541,74 +1600,145 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         # A pre-checked scan result can be stale if the same file finished uploading meanwhile
         if ($PreChecked -and -not $ForceResync -and $script:history.Contains($path)) { return }
         if (-not $script:queuedPaths.Add($path)) { return }
-        $script:uploadQueue.Enqueue([pscustomobject]@{ Path = $path; PreChecked = [bool]$PreChecked })
+        $script:uploadQueue.Enqueue([pscustomobject]@{
+            Path       = $path
+            PreChecked = [bool]$PreChecked
+            NotBefore  = [DateTime]::MinValue
+            FirstTry   = [DateTime]::MinValue
+        })
     }
 
-    function Start-UploadJob([string]$path, [bool]$preChecked) {
+    # Non-blocking readiness probe. Returns READY, WAIT or NOT_FOUND.
+    # A file is ready when it is non-empty, not growing (unchanged since the previous probe
+    # or untouched for 10s+), and can be opened without a writer holding it.
+    function Get-FileReadiness([string]$path) {
+        $info = New-Object System.IO.FileInfo($path)
+        if (-not $info.Exists) {
+            $null = $script:readyState.Remove($path)
+            return "NOT_FOUND"
+        }
+        if ($info.Length -le 0) { return "WAIT" }
+
+        $settled = ([DateTime]::UtcNow - $info.LastWriteTimeUtc).TotalSeconds -ge 10
+        $prev = $null
+        $stable = $script:readyState.TryGetValue($path, [ref]$prev) -and $prev -eq $info.Length
+        if (-not $settled -and -not $stable) {
+            $script:readyState[$path] = $info.Length
+            return "WAIT"
+        }
+
+        # Verify write-exclusivity so active recordings (OBS, Game Bar) are not uploaded mid-recording
+        foreach ($mode in @(
+            @([System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None),
+            @([System.IO.FileAccess]::Read, [System.IO.FileShare]::None),
+            # Fallback for cloud-synced files (OneDrive, iCloud) where sync engine holds shared read lock
+            @([System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite))) {
+            try {
+                $fs = [System.IO.File]::Open($path, [System.IO.FileMode]::Open, $mode[0], $mode[1])
+                $fs.Dispose()
+                $null = $script:readyState.Remove($path)
+                return "READY"
+            } catch {}
+        }
+        $script:readyState[$path] = $info.Length
+        return "WAIT"
+    }
+
+    # Checks a queued file and prepares it for upload.
+    # Returns an entry object, "WAIT" (probe again later), or $null (drop).
+    function New-UploadEntry($req) {
+        $path = $req.Path
         if ($path.Contains("\Modules\")) { return $null }
         $ext = [System.IO.Path]::GetExtension($path).ToLower()
         if (-not $script:EXT.Contains($ext)) { return $null }
-        if (-not $preChecked -and -not $ForceResync -and (Test-IsDuplicateUpload $path)) { return $null }
 
-        $name = [System.IO.Path]::GetFileName($path)
         $fileInfo = New-Object System.IO.FileInfo($path)
-        if (-not $fileInfo.Exists) { return $null }
+        if (-not $fileInfo.Exists) {
+            Remove-Retry $path
+            return $null
+        }
         # Security: Skip symbolic links and junction directories (SEC-05), allow cloud sync files (OneDrive, iCloud)
         if (Test-IsSymlinkOrJunction $fileInfo) { return $null }
         try {
             if ($fileInfo.Directory -and (Test-IsSymlinkOrJunction $fileInfo.Directory)) { return $null }
         } catch {}
+        if ($script:inFlight.Contains($path)) { return $null }
 
+        $readiness = Get-FileReadiness $path
+        if ($readiness -eq "NOT_FOUND") {
+            Remove-Retry $path
+            return $null
+        }
+        if ($readiness -eq "WAIT") {
+            if ($req.FirstTry -eq [DateTime]::MinValue) { $req.FirstTry = [DateTime]::UtcNow }
+            if (([DateTime]::UtcNow - $req.FirstTry).TotalSeconds -lt $script:READY_TIMEOUT_SECS) { return "WAIT" }
+            $null = $script:readyState.Remove($path)
+            $prev = 0
+            if ($script:retryMap.ContainsKey($path)) { $prev = $script:retryMap[$path] }
+            Write-Log "File still downloading or locked ($($fileInfo.Name)) - remaining in queue for completion." "WARN"
+            Save-Retry $path $prev
+            return $null
+        }
+
+        if (-not $req.PreChecked -and -not $ForceResync) {
+            if (Test-IsDuplicateUpload $path) { return $null }
+            if (Test-IsPermanentlyFailed $path) { return $null }
+        }
+
+        $fileInfo.Refresh()
         if (-not $script:inFlight.Add($path)) { return $null }
 
-        $started = $false
-        $tempDir = $null
-        try {
-            $fileSizeMB = [Math]::Round($fileInfo.Length / 1MB, 2)
-            if ($fileSizeMB -lt 1) {
-                $sizeLabel = "$([Math]::Round($fileInfo.Length / 1KB, 1)) KB"
-            } else {
-                $sizeLabel = "$fileSizeMB MB"
+        $entry = [pscustomobject]@{
+            Path               = $path
+            Name               = $fileInfo.Name
+            UploadPath         = $path
+            TempDir            = $null
+            UploadLength       = $fileInfo.Length
+            UploadLastWriteUtc = $fileInfo.LastWriteTimeUtc
+        }
+
+        # JFIF is plain JPEG, but gotohp/Google Photos reject the extension: upload a .jpg copy
+        if ($script:JPEG_ALIAS_EXT.Contains($ext)) {
+            try {
+                $entry.TempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("GoogleUnlimited_" + [System.Guid]::NewGuid().ToString("N"))
+                [System.IO.Directory]::CreateDirectory($entry.TempDir) | Out-Null
+                $entry.UploadPath = Join-Path $entry.TempDir ([System.IO.Path]::GetFileNameWithoutExtension($path) + ".jpg")
+                [System.IO.File]::Copy($path, $entry.UploadPath, $true)
+                try {
+                    [System.IO.File]::SetCreationTimeUtc($entry.UploadPath, $fileInfo.CreationTimeUtc)
+                    [System.IO.File]::SetLastWriteTimeUtc($entry.UploadPath, $entry.UploadLastWriteUtc)
+                } catch {}
+            } catch {
+                Write-Log "Could not prepare JPEG copy of $($entry.Name): $_" "ERROR"
+                Remove-UploadEntry $entry
+                return $null
             }
+        }
+        return $entry
+    }
+
+    function Remove-UploadEntry($entry) {
+        $null = $script:inFlight.Remove($entry.Path)
+        if ($entry.TempDir) { try { [System.IO.Directory]::Delete($entry.TempDir, $true) } catch {} }
+    }
+
+    # Launches one gotohp process for one or more prepared entries.
+    function Start-UploadJob([object[]]$batch) {
+        $entries = $batch
+        try {
+            $totalBytes = [double]0
+            foreach ($e in $entries) { $totalBytes += $e.UploadLength }
 
             Safe-ConsoleWrite ""
             Write-Host ""
-            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] Detected  : $name ($sizeLabel)" -ForegroundColor Cyan
-            Write-Host "             Path      : $path"                               -ForegroundColor DarkGray
-
-            $status = Wait-ForFileReady $path
-            if ($status -ne "READY") {
-                if ($status -eq "NOT_FOUND") {
-                    Remove-Retry $path
-                    return $null
-                }
-
-                $prev = 0
-                if ($script:retryMap.ContainsKey($path)) { $prev = $script:retryMap[$path] }
-                Write-Log "File still downloading or locked ($name) - remaining in queue for completion." "WARN"
-                Save-Retry $path $prev
-                return $null
-            }
-
-            $fileInfo.Refresh()
-            if (-not $fileInfo.Exists) {
-                Remove-Retry $path
-                return $null
-            }
-            $uploadLength = $fileInfo.Length
-            $uploadLastWriteUtc = $fileInfo.LastWriteTimeUtc
-
-            # JFIF is plain JPEG, but gotohp/Google Photos reject the extension: upload a .jpg copy
-            $uploadPath = $path
-            if ($script:JPEG_ALIAS_EXT.Contains($ext)) {
-                $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("GoogleUnlimited_" + [System.Guid]::NewGuid().ToString("N"))
-                [System.IO.Directory]::CreateDirectory($tempDir) | Out-Null
-                $uploadPath = Join-Path $tempDir ([System.IO.Path]::GetFileNameWithoutExtension($path) + ".jpg")
-                [System.IO.File]::Copy($path, $uploadPath, $true)
-                try {
-                    [System.IO.File]::SetCreationTimeUtc($uploadPath, $fileInfo.CreationTimeUtc)
-                    [System.IO.File]::SetLastWriteTimeUtc($uploadPath, $uploadLastWriteUtc)
-                } catch {}
+            $stamp = Get-Date -Format 'HH:mm:ss'
+            if ($entries.Count -eq 1) {
+                $e = $entries[0]
+                $sizeLabel = if ($e.UploadLength -lt 1MB) { "$([Math]::Round($e.UploadLength / 1KB, 1)) KB" } else { "$([Math]::Round($e.UploadLength / 1MB, 2)) MB" }
+                Write-Host "[$stamp] Detected  : $($e.Name) ($sizeLabel)" -ForegroundColor Cyan
+                Write-Host "             Path      : $($e.Path)"         -ForegroundColor DarkGray
+            } else {
+                Write-Host "[$stamp] Batch     : $($entries.Count) files ($([Math]::Round($totalBytes / 1MB, 1)) MB) - $(@($entries | Select-Object -First 3 | ForEach-Object { $_.Name }) -join ', ')$(if ($entries.Count -gt 3) { ', ...' })" -ForegroundColor Cyan
             }
 
             $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -1618,6 +1748,10 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 $uploadArgs += $script:CONFIG_ARGS
             }
             $uploadArgs += @("upload", "--no-tui")
+            if ($entries.Count -gt 1) {
+                # Concurrency comes from the pool's parallel processes; keep each batch sequential
+                $uploadArgs += @("--threads", "1")
+            }
             if ($Account) {
                 $uploadArgs += @("--account", $Account)
             }
@@ -1627,7 +1761,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             if ($Album) {
                 $uploadArgs += @("--album", $Album)
             }
-            $uploadArgs += @($uploadPath)
+            foreach ($e in $entries) { $uploadArgs += @($e.UploadPath) }
 
             if ($psi.PSObject.Properties['ArgumentList']) {
                 foreach ($arg in $uploadArgs) {
@@ -1649,13 +1783,12 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
             $stderrTask = $proc.StandardError.ReadToEndAsync()
 
-            $fileBytes = [double]$uploadLength
-            $isMB = $fileBytes -ge 1MB
+            $isMB = $totalBytes -ge 1MB
             $unitDiv = if ($isMB) { 1MB } else { 1KB }
 
             # Scale baseline speed estimation: multi-GB files estimate using realistic sustained home upload speed (e.g. 2 MB/s ~ 16 Mbps)
             # to prevent the simulated progress bar from racing to 50% and stalling. Parallel uploads share the link.
-            $estSpeed = if ($fileBytes -gt 1GB) {
+            $estSpeed = if ($totalBytes -gt 1GB) {
                 2MB
             } elseif ($script:lastUploadSpeed -and $script:lastUploadSpeed -gt 0) {
                 $script:lastUploadSpeed
@@ -1664,34 +1797,28 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             }
             $estSpeed = $estSpeed / [Math]::Max(1, $script:activeUploads.Count + 1)
 
-            $job = [pscustomobject]@{
-                Path               = $path
-                Name               = $name
-                TempDir            = $tempDir
-                Proc               = $proc
-                StdoutTask         = $stdoutTask
-                StderrTask         = $stderrTask
-                Stopwatch          = $sw
-                TimeoutSeconds     = [Math]::Max(600, [int]($uploadLength / 50KB))
-                TimedOut           = $false
-                UploadLength       = $uploadLength
-                UploadLastWriteUtc = $uploadLastWriteUtc
-                FileBytes          = $fileBytes
-                UnitDiv            = $unitDiv
-                UnitName           = $(if ($isMB) { "MB" } else { "KB" })
-                TotalFormatted     = [Math]::Round($fileBytes / $unitDiv, 1).ToString("0.0")
-                EstTotalSec        = [Math]::Max(3.0, $fileBytes / $estSpeed)
+            $timeout = 0
+            foreach ($e in $entries) { $timeout += [Math]::Max(600, [int]($e.UploadLength / 50KB)) }
+
+            return [pscustomobject]@{
+                Entries        = $entries
+                Name           = $(if ($entries.Count -eq 1) { $entries[0].Name } else { "batch of $($entries.Count)" })
+                Proc           = $proc
+                StdoutTask     = $stdoutTask
+                StderrTask     = $stderrTask
+                Stopwatch      = $sw
+                TimeoutSeconds = $timeout
+                TimedOut       = $false
+                FileBytes      = $totalBytes
+                UnitDiv        = $unitDiv
+                UnitName       = $(if ($isMB) { "MB" } else { "KB" })
+                TotalFormatted = [Math]::Round($totalBytes / $unitDiv, 1).ToString("0.0")
+                EstTotalSec    = [Math]::Max(3.0, $totalBytes / $estSpeed)
             }
-            $started = $true
-            return $job
         } catch {
-            Write-Log "EXCEPTION for ${name}: $_" "ERROR"
+            Write-Log "EXCEPTION starting upload of $($entries.Count) file(s): $_" "ERROR"
+            foreach ($e in $entries) { Remove-UploadEntry $e }
             return $null
-        } finally {
-            if (-not $started) {
-                $null = $script:inFlight.Remove($path)
-                if ($tempDir) { try { [System.IO.Directory]::Delete($tempDir, $true) } catch {} }
-            }
         }
     }
 
@@ -1758,10 +1885,38 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         Safe-ConsoleWrite $line
     }
 
+    # Parses gotohp's --no-tui JSON summary into per-file results keyed by uploaded path.
+    function Get-UploadResults([string]$stdout) {
+        $map = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+        if (-not $stdout) { return ,$map }
+        $start = $stdout.IndexOf('{')
+        $end = $stdout.LastIndexOf('}')
+        if ($start -lt 0 -or $end -le $start) { return ,$map }
+        try {
+            $doc = $stdout.Substring($start, $end - $start + 1) | ConvertFrom-Json -ErrorAction Stop
+        } catch {
+            return ,$map
+        }
+        foreach ($r in @($doc.results)) {
+            if (-not $r) { continue }
+            $res = [pscustomobject]@{
+                Success    = [bool]$r.success
+                MediaKey   = [string]$r.mediaKey
+                Error      = [string]$r.error
+                SkipCode   = [string]$r.skipCode
+                SkipReason = [string]$r.skipReason
+            }
+            $keys = @()
+            if ($r.path) { $keys += [string]$r.path }
+            foreach ($p in @($r.paths)) { if ($p) { $keys += [string]$p } }
+            foreach ($k in $keys) { $map[$k] = $res }
+        }
+        return ,$map
+    }
+
     function Complete-UploadJob($job) {
-        $path = $job.Path
-        $name = $job.Name
         $proc = $job.Proc
+        $entries = @($job.Entries)
         try {
             $stdout = ""
             $stderr = ""
@@ -1774,15 +1929,11 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             $exitCode = if ($timedOut) { -1 } else { $proc.ExitCode }
             $totalTime = [Math]::Round($job.Stopwatch.Elapsed.TotalSeconds, 1)
             $doneBar = "#" * $script:BAR_WIDTH
-            $fileBytes = $job.FileBytes
-            $totalFormatted = $job.TotalFormatted
-            $unitName = $job.UnitName
-            $uploadLength = $job.UploadLength
-            $uploadLastWriteUtc = $job.UploadLastWriteUtc
+            $results = Get-UploadResults $stdout
 
+            # Whole-output interpretation, used when gotohp gives no per-file result for a single file
             $mediaKey = ""
             $cliErr = ""
-
             if ($stdout) {
                 if ($stdout -match '"mediaKey":\s*"([^"]+)"') {
                     $mediaKey = $matches[1]
@@ -1796,50 +1947,81 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             if (-not $cliErr -and $stderr) {
                 $cliErr = $stderr.Trim()
             }
-
             $hasExplicitSuccess = ($stdout -match '"success":\s*true') -or (-not [string]::IsNullOrEmpty($mediaKey))
-            $isSuccess = ($exitCode -eq 0) -and (-not $timedOut) -and (-not $cliErr) -and $hasExplicitSuccess
 
-            if ($isSuccess) {
-                $fileInfo = New-Object System.IO.FileInfo($path)
-                $sourceChanged = $script:DELETE_FROM_HOST -and $fileInfo.Exists -and (
-                    $fileInfo.Length -ne $uploadLength -or $fileInfo.LastWriteTimeUtc -ne $uploadLastWriteUtc
-                )
-                if ($totalTime -ge 1.0 -and $fileBytes -ge 1MB) {
-                    # Per-stream speed scaled by concurrency approximates total link throughput
-                    $speed = ($fileBytes / $totalTime) * [Math]::Max(1, $script:activeUploads.Count + 1)
-                    $script:lastUploadSpeed = [Math]::Max(200KB, [Math]::Min(200MB, ($script:lastUploadSpeed * 0.4) + ($speed * 0.6)))
+            $okCount = 0
+            foreach ($entry in $entries) {
+                $name = $entry.Name
+                $path = $entry.Path
+                $r = $null
+                $isSuccess = $false
+                $entryErr = ""
+                $entryKey = ""
+                $skipReason = ""
+
+                if (-not $timedOut -and $results.TryGetValue($entry.UploadPath, [ref]$r)) {
+                    $entryKey = $r.MediaKey
+                    $entryErr = $r.Error
+                    $isSuccess = $r.Success -and -not $entryErr -and ($r.MediaKey -or $r.Success)
+                    if (-not $isSuccess -and $r.SkipCode) {
+                        $skipReason = if ($r.SkipReason) { "$($r.SkipCode): $($r.SkipReason)" } else { $r.SkipCode }
+                    }
+                } elseif ($entries.Count -eq 1) {
+                    $entryKey = $mediaKey
+                    $entryErr = $cliErr
+                    $isSuccess = ($exitCode -eq 0) -and (-not $timedOut) -and (-not $cliErr) -and $hasExplicitSuccess
+                } else {
+                    $entryErr = if ($timedOut) { "batch timed out" } elseif ($cliErr) { $cliErr } else { "no result reported by gotohp" }
                 }
-                $avgSpeed = if ($totalTime -gt 0 -and $fileBytes -gt 0) {
-                    $speed = $fileBytes / $totalTime
-                    if ($speed -ge 1MB) {
-                        " ($([Math]::Round($speed / 1MB, 1)) MB/s)"
+
+                if ($isSuccess) {
+                    $okCount++
+                    $fileInfo = New-Object System.IO.FileInfo($path)
+                    $sourceChanged = $script:DELETE_FROM_HOST -and $fileInfo.Exists -and (
+                        $fileInfo.Length -ne $entry.UploadLength -or $fileInfo.LastWriteTimeUtc -ne $entry.UploadLastWriteUtc
+                    )
+                    if ($entries.Count -eq 1) {
+                        $avgSpeed = if ($totalTime -gt 0 -and $job.FileBytes -gt 0) {
+                            $speed = $job.FileBytes / $totalTime
+                            if ($speed -ge 1MB) { " ($([Math]::Round($speed / 1MB, 1)) MB/s)" } else { " ($([Math]::Round($speed / 1KB, 1)) KB/s)" }
+                        } else { "" }
+                        Safe-ConsoleWrite ("  [$doneBar] 100.0% [OK] Uploaded in $($totalTime)s$($avgSpeed): $name ($($job.TotalFormatted) $($job.UnitName))".PadRight(70))
+                        Write-Host ""
+                        Write-Log "SUCCESS | $name ($($job.TotalFormatted) $($job.UnitName) in $($totalTime)s$($avgSpeed))" "OK"
                     } else {
-                        " ($([Math]::Round($speed / 1KB, 1)) KB/s)"
+                        Write-Log "SUCCESS | $name (batch)" "OK"
                     }
-                } else { "" }
-                Safe-ConsoleWrite ("  [$doneBar] 100.0% [OK] Uploaded in $($totalTime)s$($avgSpeed): $name ($totalFormatted $unitName)".PadRight(70))
-                Write-Host ""
-                Write-Log "SUCCESS | $name ($totalFormatted $unitName in $($totalTime)s$($avgSpeed))" "OK"
-                if ($sourceChanged) {
-                    Write-Log "Source changed during upload; keeping local file and queueing it again: $name" "WARN"
-                    Save-Retry $path 0
-                } else {
-                    $contentHash = Get-FileHashSafe $path
-                    Save-Upload $path $mediaKey $name $uploadLength $contentHash $uploadLastWriteUtc.Ticks | Out-Null
-                    Remove-UploadedSourceFile $path $uploadLength $uploadLastWriteUtc
+                    if ($sourceChanged) {
+                        Write-Log "Source changed during upload; keeping local file and queueing it again: $name" "WARN"
+                        Save-Retry $path 0
+                    } else {
+                        $contentHash = Get-FileHashSafe $path
+                        Save-Upload $path $entryKey $name $entry.UploadLength $contentHash $entry.UploadLastWriteUtc.Ticks | Out-Null
+                        Remove-UploadedSourceFile $path $entry.UploadLength $entry.UploadLastWriteUtc
+                    }
+                    continue
                 }
-            } else {
-                if ($timedOut) {
-                    Safe-ConsoleWrite ("  [--------------] TIMED OUT after $($totalTime)s: $name".PadRight(70))
-                    Write-Host ""
-                    Write-Log "TIMEOUT | Upload exceeded $($job.TimeoutSeconds)s threshold: $name" "ERROR"
-                } else {
-                    Safe-ConsoleWrite ("  [--------------] FAILED in $($totalTime)s: $name".PadRight(70))
-                    Write-Host ""
-                    if ($cliErr) {
-                        Write-Log "CLI error for ${name}: $cliErr" "WARN"
+
+                if ($skipReason) {
+                    # gotohp deliberately refused the file: retrying will not help until it changes
+                    Write-Log "SKIPPED by gotohp: $name ($skipReason) - not retried unless the file changes" "WARN"
+                    Save-PermanentFailure $path $entry.UploadLength $entry.UploadLastWriteUtc.Ticks $skipReason
+                    Remove-Retry $path
+                    continue
+                }
+
+                if ($entries.Count -eq 1) {
+                    if ($timedOut) {
+                        Safe-ConsoleWrite ("  [--------------] TIMED OUT after $($totalTime)s: $name".PadRight(70))
+                        Write-Host ""
+                        Write-Log "TIMEOUT | Upload exceeded $($job.TimeoutSeconds)s threshold: $name" "ERROR"
+                    } else {
+                        Safe-ConsoleWrite ("  [--------------] FAILED in $($totalTime)s: $name".PadRight(70))
+                        Write-Host ""
+                        if ($entryErr) { Write-Log "CLI error for ${name}: $entryErr" "WARN" }
                     }
+                } elseif ($entryErr) {
+                    Write-Log "CLI error for ${name}: $entryErr" "WARN"
                 }
 
                 $attempts = 1
@@ -1848,19 +2030,31 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 }
 
                 if ($attempts -ge $script:MAX_RETRY) {
-                    Write-Log "GAVE UP after $attempts upload attempts: $name" "ERROR"
+                    Write-Log "GAVE UP after $attempts upload attempts: $name - not retried unless the file changes" "ERROR"
+                    $reason = if ($entryErr) { $entryErr } else { "upload failed $attempts times" }
+                    Save-PermanentFailure $path $entry.UploadLength $entry.UploadLastWriteUtc.Ticks $reason
                     Remove-Retry $path
                 } else {
-                    $errSuffix = if ($cliErr) { " ($cliErr)" } else { "" }
+                    $errSuffix = if ($entryErr) { " ($entryErr)" } else { "" }
                     Write-Log "FAILED upload$errSuffix (attempt $attempts/$($script:MAX_RETRY)) - queued for retry: $name" "WARN"
                     Save-Retry $path $attempts
                 }
             }
+
+            if ($entries.Count -gt 1) {
+                Safe-ConsoleWrite ("  [$doneBar] Batch finished in $($totalTime)s: $okCount/$($entries.Count) uploaded".PadRight(70))
+                Write-Host ""
+            }
+
+            if ($okCount -gt 0 -and $totalTime -ge 1.0 -and $job.FileBytes -ge 1MB) {
+                # Per-stream speed scaled by concurrency approximates total link throughput
+                $speed = ($job.FileBytes / $totalTime) * [Math]::Max(1, $script:activeUploads.Count + 1)
+                $script:lastUploadSpeed = [Math]::Max(200KB, [Math]::Min(200MB, ($script:lastUploadSpeed * 0.4) + ($speed * 0.6)))
+            }
         } catch {
-            Write-Log "EXCEPTION for ${name}: $_" "ERROR"
+            Write-Log "EXCEPTION completing upload of $($job.Name): $_" "ERROR"
         } finally {
-            $null = $script:inFlight.Remove($path)
-            if ($job.TempDir) { try { [System.IO.Directory]::Delete($job.TempDir, $true) } catch {} }
+            foreach ($entry in $entries) { Remove-UploadEntry $entry }
             try { $proc.Dispose() } catch {}
             if ([System.IO.File]::Exists($portableConfig)) {
                 Protect-FileAcl $portableConfig
@@ -1869,6 +2063,8 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
     }
 
     # Reap finished uploads, start queued ones up to the slot limit, redraw progress.
+    # When many files are waiting, small files are grouped into batches so one gotohp
+    # process (one start-up and sign-in) handles several files.
     # Returns the number of uploads still running or waiting.
     function Update-UploadPool {
         for ($i = $script:activeUploads.Count - 1; $i -ge 0; $i--) {
@@ -1887,11 +2083,46 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             }
         }
 
-        while ($script:activeUploads.Count -lt $script:UPLOAD_SLOTS -and $script:uploadQueue.Count -gt 0) {
-            $req = $script:uploadQueue.Dequeue()
-            $null = $script:queuedPaths.Remove($req.Path)
-            $job = Start-UploadJob $req.Path $req.PreChecked
-            if ($job) { $script:activeUploads.Add($job) }
+        $now = [DateTime]::UtcNow
+        $budget = $script:uploadQueue.Count   # look at each queued file at most once per call
+        while ($script:activeUploads.Count -lt $script:UPLOAD_SLOTS -and $budget -gt 0) {
+            $batchSize = 1
+            if ($script:uploadQueue.Count -gt ($script:UPLOAD_SLOTS * 2)) {
+                $batchSize = [Math]::Min($script:BATCH_MAX, [Math]::Ceiling($script:uploadQueue.Count / $script:UPLOAD_SLOTS))
+            }
+            $entries = New-Object 'System.Collections.Generic.List[object]'
+            while ($entries.Count -lt $batchSize -and $budget -gt 0 -and $script:uploadQueue.Count -gt 0) {
+                $req = $script:uploadQueue.Peek()
+                if ($req.NotBefore -gt $now) {
+                    $script:uploadQueue.Enqueue($script:uploadQueue.Dequeue())
+                    $budget--
+                    continue
+                }
+                # Large files always go alone so one video does not hold back a whole batch
+                $len = 0
+                try { $len = (New-Object System.IO.FileInfo($req.Path)).Length } catch {}
+                $isLarge = $len -ge $script:BATCH_FILE_MAX_BYTES
+                if ($isLarge -and $entries.Count -gt 0) { break }
+
+                $null = $script:uploadQueue.Dequeue()
+                $budget--
+                $entry = New-UploadEntry $req
+                if ($entry -is [string]) {
+                    # Not ready yet: probe again in 2s without blocking other uploads
+                    $req.NotBefore = $now.AddSeconds(2)
+                    $script:uploadQueue.Enqueue($req)
+                    continue
+                }
+                $null = $script:queuedPaths.Remove($req.Path)
+                if ($entry) {
+                    $entries.Add($entry)
+                    if ($isLarge) { break }
+                }
+            }
+            if ($entries.Count -gt 0) {
+                $job = Start-UploadJob $entries.ToArray()
+                if ($job) { $script:activeUploads.Add($job) }
+            }
         }
 
         Show-UploadProgress
@@ -1907,7 +2138,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
     function Stop-AllUploads {
         foreach ($job in @($script:activeUploads)) {
             try { if (-not $job.Proc.HasExited) { $job.Proc.Kill() } } catch {}
-            if ($job.TempDir) { try { [System.IO.Directory]::Delete($job.TempDir, $true) } catch {} }
+            foreach ($entry in @($job.Entries)) { Remove-UploadEntry $entry }
         }
         $script:activeUploads.Clear()
         $script:uploadQueue.Clear()
@@ -1931,10 +2162,11 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
     $script:ScanWorker = {
         param($dirQueue, $pending, $results, $dbPath, $extSet, $forceResync, $workerErrors)
 
-        $stats = [pscustomobject]@{ Media = 0; Hashed = 0 }
+        $stats = [pscustomobject]@{ Media = 0; Hashed = 0; Failed = 0 }
         $conn = $null
         $cmdPath = $null
         $cmdName = $null
+        $cmdFailed = $null
         if (-not $forceResync) {
             try {
                 $csb = New-Object System.Data.SQLite.SQLiteConnectionStringBuilder
@@ -1949,6 +2181,14 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                 $cmdName.CommandText = "SELECT content_hash FROM uploads WHERE file_name = @fn AND file_size = @fs AND file_size > 0 LIMIT 1"
                 $null = $cmdName.Parameters.Add((New-Object System.Data.SQLite.SQLiteParameter("@fn")))
                 $null = $cmdName.Parameters.Add((New-Object System.Data.SQLite.SQLiteParameter("@fs")))
+                try {
+                    $cmdFailed = $conn.CreateCommand()
+                    $cmdFailed.CommandText = "SELECT 1 FROM failed_uploads WHERE path = @p AND file_size = @s AND last_write_ticks = @t LIMIT 1"
+                    $null = $cmdFailed.Parameters.Add((New-Object System.Data.SQLite.SQLiteParameter("@p")))
+                    $null = $cmdFailed.Parameters.Add((New-Object System.Data.SQLite.SQLiteParameter("@s")))
+                    $null = $cmdFailed.Parameters.Add((New-Object System.Data.SQLite.SQLiteParameter("@t")))
+                    $null = $cmdFailed.ExecuteScalar()   # probe: table may not exist in an old database
+                } catch { $cmdFailed = $null }
             } catch {
                 $workerErrors.Enqueue("Scanner could not open database, falling back to per-file checks: $($_.Exception.Message)")
                 if ($conn) { try { $conn.Dispose() } catch {} }
@@ -1990,6 +2230,14 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                             if (-not $conn) {
                                 $results.Add([pscustomobject]@{ Kind = "check"; Path = $path; Size = $len; Ticks = $ticks; Hash = ""; BackfillHash = $false })
                                 continue
+                            }
+
+                            # 0. Permanently failed and unchanged since: do not retry
+                            if ($cmdFailed) {
+                                $cmdFailed.Parameters[0].Value = $path
+                                $cmdFailed.Parameters[1].Value = $len
+                                $cmdFailed.Parameters[2].Value = $ticks
+                                if ($null -ne $cmdFailed.ExecuteScalar()) { $stats.Failed++; continue }
                             }
 
                             # 1. Exact path record
@@ -2123,7 +2371,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
     # Walks $Dirs in parallel and calls $OnNewFile for every file that needs uploading.
     # $OnIdle runs on the main thread between results (used to drive the upload pool).
     function Invoke-MediaScan([string[]]$Dirs, [bool]$Force, [scriptblock]$OnNewFile, [scriptblock]$OnIdle) {
-        $summary = [pscustomobject]@{ Media = 0; Hashed = 0; New = 0; Seconds = 0.0 }
+        $summary = [pscustomobject]@{ Media = 0; Hashed = 0; New = 0; Failed = 0; Seconds = 0.0 }
         $roots = Get-ScanRoots $Dirs
         if ($roots.Count -eq 0) { return $summary }
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
@@ -2165,7 +2413,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                             & $OnNewFile $item
                         }
                         "check" {
-                            if ($Force -or -not (Test-IsDuplicateUpload $item.Path)) {
+                            if ($Force -or (-not (Test-IsDuplicateUpload $item.Path) -and -not (Test-IsPermanentlyFailed $item.Path))) {
                                 $summary.New++
                                 & $OnNewFile $item
                             }
@@ -2198,6 +2446,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                         if ($s -and $s.PSObject.Properties["Media"]) {
                             $summary.Media += [int]$s.Media
                             $summary.Hashed += [int]$s.Hashed
+                            $summary.Failed += [int]$s.Failed
                         }
                     }
                     foreach ($err in $w.PS.Streams.Error) { $workerErrors.Enqueue("Scanner thread error: $err") }
@@ -2308,6 +2557,8 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         $retCount   = $script:retryMap.Count
         Write-Host "  Total Uploaded Files : $totalCount" -ForegroundColor Yellow
         Write-Host "  Pending Retries      : $retCount"   -ForegroundColor $(if ($retCount -gt 0) { "Red" } else { "Green" })
+        $failedRows = @(Invoke-SqliteQuery -DataSource $script:DB -Query "SELECT path, reason, failed_at FROM failed_uploads ORDER BY failed_at DESC" -ErrorAction SilentlyContinue)
+        Write-Host "  Failed (not retried) : $($failedRows.Count)" -ForegroundColor $(if ($failedRows.Count -gt 0) { "DarkYellow" } else { "Green" })
         
         $recent = Invoke-SqliteQuery -DataSource $script:DB `
             -Query "SELECT path, uploaded_at FROM uploads ORDER BY uploaded_at DESC LIMIT 10"
@@ -2320,6 +2571,15 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
             }
         }
         
+        if ($failedRows.Count -gt 0) {
+            Write-Host ""
+            Write-Host "  Failed Files (retried automatically once the file changes):" -ForegroundColor DarkYellow
+            foreach ($fr in ($failedRows | Select-Object -First 20)) {
+                Write-Host "    [$($fr.failed_at)] $([System.IO.Path]::GetFileName($fr.path)) - $($fr.reason)" -ForegroundColor DarkYellow
+            }
+            if ($failedRows.Count -gt 20) { Write-Host "    ... and $($failedRows.Count - 20) more" -ForegroundColor DarkYellow }
+        }
+
         if ($retCount -gt 0) {
             Write-Host ""
             Write-Host "  Pending Retries in Queue:" -ForegroundColor DarkYellow
@@ -2389,7 +2649,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         -OnNewFile { param($item) Request-Upload $item.Path -PreChecked } `
         -OnIdle { $null = Update-UploadPool }
     Safe-ConsoleWrite ""
-    Write-Log "Startup scan: $($scanSummary.Media) media file(s) checked in $($scanSummary.Seconds)s ($($scanSummary.Hashed) hashed), $($scanSummary.New) new." "INFO"
+    Write-Log "Startup scan: $($scanSummary.Media) media file(s) checked in $($scanSummary.Seconds)s ($($scanSummary.Hashed) hashed), $($scanSummary.New) new$(if ($scanSummary.Failed -gt 0) { ", $($scanSummary.Failed) skipped after earlier permanent failures" })." "INFO"
 
     if ($scanSummary.New -eq 0 -and $script:uploadQueue.Count -eq 0 -and $script:activeUploads.Count -eq 0) {
         Write-Host "[Phase 1] [OK] Everything backed up - zero new files." -ForegroundColor Green
@@ -2470,6 +2730,7 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
     }
 
     $script:watchers = New-Object 'System.Collections.Generic.List[System.IO.FileSystemWatcher]'
+    $script:watchState = [hashtable]::Synchronized(@{ SweepRequested = $false })
 
     foreach ($dir in $script:WATCH_DIRS) {
         try {
@@ -2483,8 +2744,10 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
                                        [System.IO.NotifyFilters]::CreationTime -bor `
                                        [System.IO.NotifyFilters]::DirectoryName
 
-            Register-ObjectEvent $w 'Error' -Action {
-                Write-Log "FSW buffer overflow on $($Event.Sender.Path)" "WARN"
+            # On overflow events are lost: log it and ask the main loop for an immediate safety sweep
+            Register-ObjectEvent $w 'Error' -MessageData $script:watchState -Action {
+                $Event.MessageData.SweepRequested = $true
+                Write-Log "FSW buffer overflow on $($Event.Sender.Path) - running a safety sweep to catch missed files" "WARN"
             } | Out-Null
             Register-ObjectEvent $w 'Created' -Action $action | Out-Null
             Register-ObjectEvent $w 'Changed' -Action $action | Out-Null
@@ -2536,8 +2799,10 @@ CREATE INDEX IF NOT EXISTS idx_logs_level ON logs(level);
         }
 
         # Recursive filesystem safety sweep every 15 minutes ($script:SWEEP_INTERVAL_SECS seconds)
-        if (($now - $lastSweep).TotalSeconds -ge $script:SWEEP_INTERVAL_SECS) {
+        $sweepRequested = $script:watchState.SweepRequested -and ($now - $lastSweep).TotalSeconds -ge 30
+        if ($sweepRequested -or ($now - $lastSweep).TotalSeconds -ge $script:SWEEP_INTERVAL_SECS) {
             $lastSweep = $now
+            $script:watchState.SweepRequested = $false
             try {
                 # Sweep always de-duplicates (never forced), using the same parallel scanner
                 $null = Invoke-MediaScan -Dirs $script:WATCH_DIRS -Force $false `
