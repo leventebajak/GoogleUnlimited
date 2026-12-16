@@ -101,6 +101,7 @@ type result struct {
 	j      *job
 	res    uploader.Result
 	err    error
+	hash   string // SHA-256 of the source, computed on the upload goroutine
 	album  string // album key after adding (when an album is set)
 	albErr error
 }
@@ -599,8 +600,12 @@ func (e *Engine) start(en *entry) {
 			}
 		})
 		r := result{j: j, res: res, err: err}
-		if err == nil && e.cfg.Album != "" && res.MediaKey != "" {
-			r.album, r.albErr = e.addToAlbum(res.MediaKey)
+		if err == nil {
+			// Hash here, not on the main loop: a large video takes seconds
+			r.hash, _ = media.HashFile(en.path)
+			if e.cfg.Album != "" && res.MediaKey != "" {
+				r.album, r.albErr = e.addToAlbum(res.MediaKey)
+			}
 		}
 		e.results <- r
 	}()
@@ -678,10 +683,9 @@ func (e *Engine) complete(r result) {
 			e.saveRetry(en.path, 0)
 			return
 		}
-		hash, _ := media.HashFile(en.path)
 		err := e.db.SaveUpload(store.Upload{
 			Path: en.path, MediaKey: r.res.MediaKey, FileName: en.name, Size: en.size,
-			Hash: hash, Ticks: media.Ticks(en.modTime),
+			Hash: r.hash, Ticks: media.Ticks(en.modTime),
 		})
 		if err != nil {
 			e.Log("ERROR", "Failed to persist upload record for "+en.name+" to database: "+err.Error())
