@@ -5,6 +5,7 @@ package instance
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -52,3 +53,8 @@ func requestStop(_ string, pid int) error {
 func kill(pid int) error { return syscall.Kill(pid, syscall.SIGKILL) }
 
 func stopRequests(parent context.Context, _ string) context.Context { return parent }
+
+func execOutput(name string, args ...string) (string, error) {
+	b, err := exec.Command(name, args...).Output()
+	return string(b), err
+}

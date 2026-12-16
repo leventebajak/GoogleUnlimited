@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -215,11 +214,4 @@ func (c *cli) cmdStop() error {
 	}
 	c.con.Println(ui.Green, fmt.Sprintf("[OK] Stopped the watcher (PID %d). Uploads in progress were ended with it.", pid))
 	return nil
-}
-
-func plural(n int, word string) string {
-	if n == 1 {
-		return fmt.Sprintf("%d %s", n, word)
-	}
-	return fmt.Sprintf("%d %ss", n, strings.TrimSuffix(word, "s"))
 }

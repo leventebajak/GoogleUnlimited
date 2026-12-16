@@ -46,6 +46,7 @@ func (w *Watcher) emit(ctx context.Context, path string) {
 	}
 }
 
+//lint:ignore U1000 used by the Windows and Linux backends
 func (w *Watcher) overflow() {
 	select {
 	case w.Overflow <- struct{}{}:

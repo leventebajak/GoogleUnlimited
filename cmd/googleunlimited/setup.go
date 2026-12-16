@@ -151,7 +151,8 @@ func (c *cli) menu() error {
 		c.con.Println("", "  [0] Exit")
 		c.con.Println(ui.Cyan, rule)
 		var err error
-		switch prompt("Select an option: ") {
+		choice := prompt("Select an option: ")
+		switch choice {
 		case "0", "q", "Q":
 			return nil
 		case "1":
@@ -168,12 +169,15 @@ func (c *cli) menu() error {
 			err = c.cmdDisable()
 		case "7":
 			err = c.cmdStop()
-		case "8":
-			err = c.cmdDirs(nil)
-			continue
-		case "9":
-			err = c.cmdCreds(nil)
-			continue
+		case "8", "9":
+			if choice == "8" {
+				err = c.cmdDirs(nil)
+			} else {
+				err = c.cmdCreds(nil)
+			}
+			if err == nil {
+				continue
+			}
 		case "10":
 			if confirm("Upload every file in the watched folders again, even ones already backed up?") {
 				err = c.cmdRun(nil, true)
@@ -191,4 +195,3 @@ func (c *cli) menu() error {
 		c.waitEnter()
 	}
 }
-
