@@ -137,6 +137,9 @@ func Check(ctx context.Context, repo string) (*Release, error) {
 	}
 	b, err := get(ctx, APIBase+"/repos/"+repo+"/releases/latest", 1<<20)
 	if err != nil {
+		if strings.HasSuffix(err.Error(), "HTTP 404") {
+			return nil, fmt.Errorf("no release has been published at https://github.com/%s/releases yet", repo)
+		}
 		return nil, err
 	}
 	var gr ghRelease
