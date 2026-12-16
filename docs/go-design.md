@@ -1,6 +1,6 @@
 # GoogleUnlimited in Go: design
 
-Status: **draft, waiting for approval.** One Go program replaces `WatchAndUpload.ps1` + `GoogleUnlimited.bat` (Windows) and `google-unlimited.sh` (Linux/macOS), with the same behaviour and the same files on disk.
+Status: **approved and implemented** (see "Implementation notes" at the end for where the code differs from this plan). One Go program replaces `WatchAndUpload.ps1` + `GoogleUnlimited.bat` (Windows) and `google-unlimited.sh` (Linux/macOS), with the same behaviour and the same files on disk.
 
 ## 1. How gotohp is used: as a vendored library
 
@@ -218,3 +218,16 @@ googleunlimited version | help
 2. **Drop batching** in favour of one reused signed-in client per worker?
 3. **macOS live watching:** a pure-Go directory poller (recommended), or FSEvents through cgo, which is built on a macOS runner and is also untestable here?
 4. **Binary/command name** `googleunlimited`, with `run`/`start`/`stop`…?
+
+## Implementation notes
+
+Approved with all four recommended choices: gotohp as a vendored library, no batching, the macOS directory poller, and the `googleunlimited` name and commands. Where the code differs from the plan above:
+
+- **Live watching starts before the startup scan**, so files added during a long first sync are not missed. The scripts only started watching after phase 1.
+- **New `albums` table** in `gphotos.db`. It keeps the key of the album made for `--album NAME`, so the album is created once. The scripts created a new same-named album on every gotohp run. The scripts ignore the table.
+- **Format pre-check:** files that gotohp's format filter rejects (`.raw`, `.srw`, `.flv`, `.vob`) fail permanently straight away. Before, gotohp silently dropped them and the scripts retried them 3 times.
+- **Error text is redacted** (`internal/redact`): credential fields, bearer tokens and upload IDs are removed, and the text is capped at 300 characters before it is logged.
+- **Windows readiness check:** the scripts' last fallback (opening with shared read/write) accepted nearly any file. The Go version waits while another program holds the file open for writing, if the file changed in the last minute (the Unix `lsof` rule).
+- **10 KB minimum:** the README promised it, but neither script enforced it. The Go version doesn't either, and the README line is fixed.
+- **Live photo pairing** (gotohp's `UploadManager`) isn't used. Files are uploaded one by one, as the scripts did.
+- **Linux DB fixture:** it is generated in CI by `tests/make_db_fixture.sh`, which runs the real bash script. The Windows fixture is committed.

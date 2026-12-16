@@ -12,6 +12,12 @@
 ## Table of Contents
 
 - [Overview](#overview)
+- [Single Program for Every OS (`googleunlimited`)](#single-program-for-every-os-googleunlimited)
+  - [Install](#install)
+  - [Moving from the scripts](#moving-from-the-scripts)
+  - [Commands](#commands)
+  - [How it differs from the scripts](#how-it-differs-from-the-scripts)
+  - [Building from source and releases](#building-from-source-and-releases)
 - [Features](#features)
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
@@ -44,6 +50,93 @@
 **GoogleUnlimited** monitors local folders on your computer and automatically synchronizes eligible photos and videos to your Google Photos library. It pairs native operating system event watchers (PowerShell on Windows, `fswatch` on macOS, and `inotify-tools` on Linux) with an embedded SQLite database (`gphotos.db`) and the standalone [`gotohp`](https://github.com/xob0t/gotohp) CLI binary.
 
 The upload engine communicates directly with Google's mobile upload endpoints using Google Pixel device emulation. Because the requests present as a Pixel device, media backed up through this mechanism is processed according to Google Photos Pixel backup rules.
+
+---
+
+## Single Program for Every OS (`googleunlimited`)
+
+GoogleUnlimited is now also one program, `googleunlimited` (`googleunlimited.exe` on Windows), that does everything the PowerShell and bash scripts do, the same way on Windows, macOS and Linux. It uses the same files in the same folder (`gphotos.db`, `gotohp.config`, `watch_dirs.txt`), so your upload history and accounts carry over, and a dual-boot machine can share one history between the Windows and Linux copies.
+
+It needs nothing else installed: no PowerShell modules, no `sqlite3`, `inotify-tools`, `fswatch` or `curl`, and no separate `gotohp-cli` binary. The upload code of [`gotohp`](https://github.com/xob0t/gotohp) (MIT licensed) is built in, unchanged: it talks to Google exactly as the `gotohp-cli` the scripts run (same requests, same device profile; see `third_party/gotohp/VENDORED.md`).
+
+The scripts below stay in the repository for now; the sections after this one describe them.
+
+### Install
+
+1. Download the archive for your system from the project's **Releases** page, together with `SHA256SUMS`, and check it:
+   ```bash
+   sha256sum -c SHA256SUMS --ignore-missing        # Linux
+   shasum -a 256 -c SHA256SUMS --ignore-missing    # macOS
+   ```
+   ```powershell
+   Get-FileHash googleunlimited_windows_amd64.zip -Algorithm SHA256   # compare with SHA256SUMS
+   ```
+   | System | Archive |
+   | :--- | :--- |
+   | Windows 10/11 (64-bit) | `googleunlimited_windows_amd64.zip` |
+   | Linux x86_64 | `googleunlimited_linux_amd64.tar.gz` |
+   | Linux ARM64 (Raspberry Pi 4/5, ...) | `googleunlimited_linux_arm64.tar.gz` |
+   | macOS Apple Silicon | `googleunlimited_darwin_arm64.tar.gz` |
+   | macOS Intel | `googleunlimited_darwin_amd64.tar.gz` |
+2. Unpack it into the folder that should hold your settings and history (your existing GoogleUnlimited folder, if you have one).
+   On macOS the downloaded binary is not signed; allow it once with `xattr -d com.apple.quarantine googleunlimited`.
+3. Sign in (once):
+   ```bash
+   ./googleunlimited creds add
+   ```
+   It asks for the `oauth_token` cookie with hidden input; see [Retrieving the `oauth_token`](#retrieving-the-oauth_token). `echo "<token>" | ./googleunlimited creds add -` reads it from standard input instead.
+4. Start it: double-click it (Windows) or run `./googleunlimited` to get the menu, or `googleunlimited run` to watch in the current window, or `googleunlimited start` to run in the background. `googleunlimited enable` starts it whenever you log in.
+
+### Moving from the scripts
+
+1. Stop the old watcher: `GoogleUnlimited.bat stop` or `./google-unlimited.sh stop`. The new program refuses to start while the old one runs in the same folder (on Windows it takes the PowerShell watcher's lock as well, so the two can never run together).
+2. Put `googleunlimited` into the same folder as the scripts. It finds `gphotos.db`, `gotohp.config` and `watch_dirs.txt` there. Nothing is uploaded again: files are recognised from the existing history, mostly without even reading them.
+3. Run `googleunlimited enable` if the old version started on login. It replaces the old startup entry (same shortcut, systemd unit and launchd agent names).
+
+### Commands
+
+Running `googleunlimited` without a command, or double-clicking it, opens a menu with all of these.
+
+| Command | What it does |
+| :--- | :--- |
+| `run [dirs...]` | Watch in this window, with the live progress panel. Options: `--jobs N` (parallel uploads, 1–16, default 3), `--album NAME`, `--account EMAIL`, `--force-resync`, `--scan-threads N`. |
+| `start` | Run the watcher in the background, without a window. |
+| `stop` | Stop the background watcher; uploads in progress end with it. |
+| `status` | Totals, what the watcher is doing right now (scan progress, each upload with speed, time left), failed files and the retry queue. Warns if the watcher has not updated its state for 30 s. |
+| `logs [-n N]` | The last N activity log entries (default 30). |
+| `dirs` | Folder manager; or `dirs list`, `dirs add DIR`, `dirs remove DIR\|N`, `dirs reset`. |
+| `creds` | Accounts; or `creds list`, `creds add [-]`, `creds set EMAIL`, `creds remove EMAIL`. |
+| `resync [dirs...]` | Upload everything again, even files already recorded (Google still skips photos it already has). |
+| `enable` / `disable` | Start on login on or off: a shortcut in the Windows Startup folder, a systemd user service (`google-unlimited.service`), or a launchd agent (`com.googleunlimited.watcher`). |
+| `update [--check] [--yes]` | Install the latest release from GitHub after checking its SHA-256 against the release's `SHA256SUMS`; a running watcher is stopped and restarted. Settings and history are kept. |
+| `version`, `help` | |
+
+`--home DIR` before the command uses another install folder.
+
+All behaviour described in the rest of this README applies: watched folders and `watch_dirs.txt` (both `%VAR%` and `$VAR`/`${VAR}`/`~` work on every OS), the 39 supported formats, `.jfif` uploaded as a `.jpg` copy, links and junctions skipped while OneDrive/iCloud placeholders are allowed, the fast startup scan that starts uploading while it runs, the 15-minute safety sweep (and an immediate one when the folder watcher overflows), files still being written re-checked every 2 s for up to 90 s, the retry queue, permanent failures listed by `status` until the file changes, `delete_from_host`, `watcher_state.json`, and owner-only permissions on the database, state file and `gotohp.config`.
+
+### How it differs from the scripts
+
+- **Real progress everywhere.** Progress comes from inside the upload (checking the library, bytes sent, finishing), on every OS. macOS no longer shows an estimate.
+- **No batches.** Each upload worker signs in once and reuses that connection for every file, which is what batching of up to 20 files per gotohp process was for.
+- **Folder watching:** Windows uses one recursive watch per folder (like before), Linux uses inotify directly (no `inotify-tools`), macOS checks folder timestamps every 3 seconds and re-lists only the folders that changed (no `fswatch`). The live watcher starts before the startup scan, so files added during a long first sync are not missed.
+- **Albums:** with `--album NAME` the album is created once and later uploads are added to it (the key is kept in a new `albums` table in `gphotos.db`, which the scripts ignore); before, every gotohp run created another album with the same name.
+- **Formats Google Photos does not accept** (`.raw`, `.srw`, `.flv`, `.vob`) are recorded as failed straight away instead of after three attempts.
+- **Error text is cleaned** of tokens and credentials before it is logged.
+- **Updates** come from GitHub releases with checksums instead of a git pull or a download of the scripts.
+
+### Building from source and releases
+
+```bash
+go build ./cmd/googleunlimited        # needs Go (see go.mod); no C compiler
+go test ./...                          # unit tests and an end-to-end test with a fake uploader
+```
+
+The tests never contact Google: the end-to-end test builds the program with `-tags testfake`, which only exists in test builds. CI (`.github/workflows/go.yml`) runs them on Windows, Linux and macOS and also opens a `gphotos.db` written by the real bash script; `internal/store/testdata/windows_watcher.db` was written by the real PowerShell watcher (`tests/make_db_fixture.ps1`).
+
+Pushing a tag such as `v1.0.0` runs `.github/workflows/release.yml`, which tests, builds the five archives with `SHA256SUMS` and publishes a GitHub release. Binaries built from source cannot update themselves (`update` tells you to rebuild).
+
+`scripts/vendor-gotohp.sh <tag>` updates the built-in gotohp code; review the diff before committing. `scripts/vendor-gotohp.sh --check` (run by CI) fails if the copy differs from upstream.
 
 ---
 
@@ -389,7 +482,7 @@ When a `watch_dirs.txt` file exists in the repository root, the watcher switches
 
 ### Supported Media Formats (39 Formats)
 
-Files are checked against a verified whitelist of extensions (case-insensitive) and must be at least 10 KB in size:
+Files are checked against a verified whitelist of extensions (case-insensitive):
 
 - **Standard Photos & Images (12)**:  
   `.jpg`, `.jpeg`, `.png`, `.heic`, `.heif`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.tif`, `.jfif` (uploaded as a `.jpg` copy), `.avif`
@@ -505,6 +598,13 @@ CREATE TABLE retry_queue (
     path         TEXT PRIMARY KEY,
     attempts     INTEGER NOT NULL DEFAULT 0,
     last_attempt TEXT
+);
+
+-- Album created for --album NAME (Go version only; the scripts ignore it)
+CREATE TABLE albums (
+    name       TEXT PRIMARY KEY,
+    album_key  TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
 -- Operational activity logs (auto-purged after 30 days)
@@ -631,7 +731,7 @@ CREATE TABLE logs (
 
 ## Credits and License
 
-- **Google Photos Engine**: Powered by [`xob0t/gotohp`](https://github.com/xob0t/gotohp) by [xob0t](https://github.com/xob0t) (licensed under the GNU General Public License v3.0).
+- **Google Photos Engine**: Powered by [`xob0t/gotohp`](https://github.com/xob0t/gotohp) by [xob0t](https://github.com/xob0t) (MIT License; the copy built into `googleunlimited` is in `third_party/gotohp` with its license).
 - **Windows SQLite Engine**: Powered by [`PSSQLite`](https://github.com/RamblingCookieMonster/PSSQLite) by RamblingCookieMonster (licensed under the Apache License 2.0).
 - **Issues & Contributions**: Report bugs, suggest enhancements, or submit pull requests on GitHub:  
   👉 **[GoogleUnlimited Issue Tracker](https://github.com/shishir0x/GoogleUnlimited/issues)**
