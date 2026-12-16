@@ -31,3 +31,6 @@ $RECYCLE.BIN/
 .installed_commit
 watcher_state.json
 watcher_state.json.tmp
+
+# Test fixtures (no personal data; regenerate with tests/make_db_fixture.*)
+!internal/store/testdata/*.db
