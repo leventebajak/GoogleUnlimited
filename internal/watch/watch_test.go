@@ -68,5 +68,5 @@ func run(t *testing.T, poll bool) {
 	}
 }
 
-func TestNativeWatcher(t *testing.T) { run(t, false) }
+func TestNativeWatcher(t *testing.T)  { run(t, false) }
 func TestPollingWatcher(t *testing.T) { run(t, true) }

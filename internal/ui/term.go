@@ -60,7 +60,9 @@ func (c *Console) Println(col Color, s string) {
 }
 
 // Printf is Println with formatting.
-func (c *Console) Printf(col Color, format string, a ...any) { c.Println(col, fmt.Sprintf(format, a...)) }
+func (c *Console) Printf(col Color, format string, a ...any) {
+	c.Println(col, fmt.Sprintf(format, a...))
+}
 
 func (c *Console) clearLocked() {
 	if c.panelLines <= 0 {

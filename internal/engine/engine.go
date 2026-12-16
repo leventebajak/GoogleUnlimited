@@ -560,6 +560,8 @@ func (e *Engine) fill() {
 			e.stats.DoneBytes += r.length
 			continue
 		}
+		// The file may have grown since it was queued (it was still being written)
+		e.stats.QueuedBytes += en.size - r.length
 		e.start(en)
 	}
 }
