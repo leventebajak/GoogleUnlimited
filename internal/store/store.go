@@ -58,6 +58,7 @@ var migrations = []string{
     reason           TEXT,
     failed_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 )`,
+	albumsTable,
 }
 
 // Store is the open database. Reads may run concurrently; writes are serialised.
@@ -401,4 +402,30 @@ func (s *Store) RecentUploads(n int) ([]Upload, error) {
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// The albums table is new in the Go version (the scripts ignore it): it keeps
+// the key of the album created for --album NAME, so later runs add to the same
+// album instead of creating another one with the same name.
+const albumsTable = `CREATE TABLE IF NOT EXISTS albums (
+    name       TEXT PRIMARY KEY,
+    album_key  TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+)`
+
+// AlbumKey returns the stored key of the album with this name.
+func (s *Store) AlbumKey(name string) (string, bool) {
+	var k string
+	if err := s.db.QueryRow(`SELECT album_key FROM albums WHERE name = ?`, name).Scan(&k); err != nil {
+		return "", false
+	}
+	return k, true
+}
+
+// SaveAlbumKey remembers the key of the album created for name.
+func (s *Store) SaveAlbumKey(name, key string) error {
+	s.wmu.Lock()
+	defer s.wmu.Unlock()
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO albums(name, album_key) VALUES(?, ?)`, name, key)
+	return err
 }
