@@ -13,6 +13,7 @@ import (
 	"golang.org/x/term"
 
 	"googleunlimited/internal/app"
+	"googleunlimited/internal/redact"
 	"googleunlimited/internal/ui"
 	"googleunlimited/internal/update"
 )
@@ -41,7 +42,7 @@ func main() {
 		if errors.As(err, &ee) {
 			code = int(ee)
 		} else {
-			fmt.Fprintln(os.Stderr, "Error:", err)
+			fmt.Fprintln(os.Stderr, "Error:", redact.Error(err))
 			code = 1
 		}
 	}

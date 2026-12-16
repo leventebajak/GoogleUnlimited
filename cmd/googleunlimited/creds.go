@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/term"
 
+	"googleunlimited/internal/redact"
 	"googleunlimited/internal/secure"
 	"googleunlimited/internal/ui"
 	"googleunlimited/internal/uploader"
@@ -95,8 +96,7 @@ func (c *cli) addAccount(value string) error {
 	c.con.Println(ui.Gray, "Signing in to Google...")
 	email, err := uploader.AddAccount(value)
 	if err != nil {
-		// The error never contains the token itself
-		return fmt.Errorf("sign-in failed: %w", err)
+		return fmt.Errorf("sign-in failed: %s", redact.Error(err))
 	}
 	c.con.Println(ui.Green, "[OK] Account "+email+" connected and selected.")
 	return nil

@@ -19,6 +19,7 @@ import (
 
 	"googleunlimited/internal/dedup"
 	"googleunlimited/internal/media"
+	"googleunlimited/internal/redact"
 	"googleunlimited/internal/scan"
 	"googleunlimited/internal/state"
 	"googleunlimited/internal/store"
@@ -668,7 +669,7 @@ func (e *Engine) complete(r result) {
 			e.Log("OK", fmt.Sprintf("SUCCESS | %s (%s in %.1fs%s)", en.name, ui.Bytes(float64(en.size)), elapsed, speed))
 		}
 		if r.albErr != nil {
-			e.Log("WARN", "Could not add "+en.name+" to album "+e.cfg.Album+": "+r.albErr.Error())
+			e.Log("WARN", "Could not add "+en.name+" to album "+e.cfg.Album+": "+redact.Error(r.albErr))
 		}
 		fi, statErr := os.Stat(en.path)
 		changed := statErr == nil && (fi.Size() != en.size || !fi.ModTime().Equal(en.modTime))
@@ -698,10 +699,10 @@ func (e *Engine) complete(r result) {
 	if reason, ok := uploader.IsPermanent(r.err); ok {
 		// Refused: retrying will not help until the file changes
 		e.Log("WARN", "SKIPPED by gotohp: "+en.name+" ("+reason+") - not retried unless the file changes")
-		e.saveFailed(en, reason)
+		e.saveFailed(en, redact.String(reason))
 		return
 	}
-	errText := r.err.Error()
+	errText := redact.Error(r.err)
 	e.Log("WARN", "Upload error for "+en.name+": "+errText)
 	attempts := e.attempts(en.path) + 1
 	if attempts >= MaxRetry {
