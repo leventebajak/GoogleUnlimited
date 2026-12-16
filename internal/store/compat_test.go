@@ -211,3 +211,39 @@ func hashBytes(t *testing.T, b []byte) string {
 	}
 	return h
 }
+
+// TestScriptTicksMatchGo: a DB written by the real script (CI: GU_SCRIPT_DB) with
+// the media files it uploaded (GU_SCRIPT_MEDIA): every file must count as
+// unchanged from its timestamp alone, so moving to the Go version re-reads nothing.
+func TestScriptTicksMatchGo(t *testing.T) {
+	src, mediaDir := os.Getenv("GU_SCRIPT_DB"), os.Getenv("GU_SCRIPT_MEDIA")
+	if src == "" || mediaDir == "" {
+		t.Skip("GU_SCRIPT_DB/GU_SCRIPT_MEDIA not set (CI generates them with tests/make_db_fixture.*)")
+	}
+	dbPath := filepath.Join(t.TempDir(), "gphotos.db")
+	copyFile(t, src, dbPath)
+	s, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	hashes := 0
+	chk := dedup.NewChecker(s)
+	chk.Hash = func(p string) (string, error) { hashes++; return media.HashFile(p) }
+	rows, _ := s.RecentUploads(100)
+	if len(rows) != 4 {
+		t.Fatalf("%d rows", len(rows))
+	}
+	for _, u := range rows {
+		if filepath.Dir(u.Path) != filepath.Clean(mediaDir) {
+			t.Fatalf("row path %s not in %s", u.Path, mediaDir)
+		}
+		d, ok, err := chk.CheckPath(u.Path)
+		if !ok || err != nil || d.Kind != dedup.Unchanged {
+			t.Errorf("%s: %v ok=%v err=%v (script ticks %d, Go ticks %d)", u.FileName, d.Kind, ok, err, u.Ticks, d.Ticks)
+		}
+	}
+	if hashes != 0 {
+		t.Errorf("%d files hashed", hashes)
+	}
+}

@@ -6,7 +6,11 @@
 # Media files are deterministic (see fixtureBytes in internal/store/compat_test.go):
 #   file i (1..4) is named IMG_000i.jpg, 20000+i*1000 bytes, byte k = (k*7 + i) mod 251
 # Run from the repo root:  pwsh -NoProfile -File tests/make_db_fixture.ps1
+# With -Output X.db -KeepMedia DIR the DB goes to X.db and the media files are kept in DIR
+# (timestamps preserved, DB paths pointing at them): CI uses this to check that the Go
+# version sees every file as unchanged without hashing it.
 # =====================================================================
+param([string]$Output = "", [string]$KeepMedia = "")
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $root = Join-Path ([System.IO.Path]::GetTempPath()) ("gu_fixture_" + [guid]::NewGuid().ToString("N"))
@@ -74,9 +78,20 @@ public static class FakeGotohp {
 
     $dest = Join-Path $repoRoot "internal\store\testdata"
     [System.IO.Directory]::CreateDirectory($dest) | Out-Null
+    $outFile = if ($Output) { $Output } else { Join-Path $dest "windows_watcher.db" }
     # Fold the WAL into the main file so the fixture is a single file
     Import-Module (Join-Path $install "Modules\PSSQLite\PSSQLite.psd1")
     Invoke-SqliteQuery -DataSource (Join-Path $install "gphotos.db") -Query "PRAGMA wal_checkpoint(TRUNCATE);" | Out-Null
+    if ($KeepMedia) {
+        [System.IO.Directory]::CreateDirectory($KeepMedia) | Out-Null
+        foreach ($f in [System.IO.Directory]::GetFiles($media)) {
+            $dst = Join-Path $KeepMedia ([System.IO.Path]::GetFileName($f))
+            [System.IO.File]::Copy($f, $dst, $true)
+            [System.IO.File]::SetLastWriteTimeUtc($dst, [System.IO.File]::GetLastWriteTimeUtc($f))
+        }
+        Invoke-SqliteQuery -DataSource (Join-Path $install "gphotos.db") -Query "UPDATE uploads SET path = REPLACE(path, @m, @k);" `
+            -SqlParameters @{ m = $media; k = $KeepMedia } | Out-Null
+    }
     # Replace the temp folder (it contains the local user name) with a neutral path
     Invoke-SqliteQuery -DataSource (Join-Path $install "gphotos.db") -Query @"
 UPDATE uploads SET path = REPLACE(path, @r, 'C:\gu_fixture');
@@ -86,10 +101,10 @@ UPDATE logs SET message = REPLACE(message, @r, 'C:\gu_fixture');
 UPDATE logs SET message = REPLACE(message, @u, 'C:\Users\user');
 VACUUM;
 "@ -SqlParameters @{ r = $root; u = $env:USERPROFILE } | Out-Null
-    Copy-Item -LiteralPath (Join-Path $install "gphotos.db") -Destination (Join-Path $dest "windows_watcher.db") -Force
-    $rows = Invoke-SqliteQuery -DataSource (Join-Path $dest "windows_watcher.db") -Query "SELECT path, file_name, file_size, content_hash, last_write_ticks FROM uploads"
+    Copy-Item -LiteralPath (Join-Path $install "gphotos.db") -Destination $outFile -Force
+    $rows = Invoke-SqliteQuery -DataSource $outFile -Query "SELECT path, file_name, file_size, content_hash, last_write_ticks FROM uploads"
     $rows | Format-Table -AutoSize | Out-String | Write-Host
-    Write-Host "Fixture written: $(Join-Path $dest 'windows_watcher.db') ($(@($rows).Count) uploads)"
+    Write-Host "Fixture written: $outFile ($(@($rows).Count) uploads)"
 } finally {
     if ($watcher) { Stop-Process -Id $watcher.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Milliseconds 500
