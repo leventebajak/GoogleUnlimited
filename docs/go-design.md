@@ -230,4 +230,5 @@ Approved with all four recommended choices: gotohp as a vendored library, no bat
 - **Windows readiness check:** the scripts' last fallback (opening with shared read/write) accepted nearly any file. The Go version waits while another program holds the file open for writing, if the file changed in the last minute (the Unix `lsof` rule).
 - **10 KB minimum:** the README promised it, but neither script enforced it. The Go version doesn't either, and the README line is fixed.
 - **Live photo pairing** (gotohp's `UploadManager`) isn't used. Files are uploaded one by one, as the scripts did.
-- **Linux DB fixture:** it is generated in CI by `tests/make_db_fixture.sh`, which runs the real bash script. The Windows fixture is committed.
+- **Linux DB fixture:** while the scripts still existed, CI generated it with the real bash script and checked that Go reads its timestamps identically. The Windows fixture, written by the real PowerShell watcher, is committed and still tested.
+- **Scripts removed:** once the Go program passed CI on all three OSes, the scripts, the bundled gotohp binaries, PSSQLite and the script tests were removed. The Go program still refuses to run next to a script watcher left running from an older install (PowerShell mutex, `.watcher.pid`).

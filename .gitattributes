@@ -1,10 +1,4 @@
-# Enforce LF endings on shell scripts and systemd service files
 *.sh text eol=lf
-*.service text eol=lf
-*.plist text eol=lf
-*.ps1 text eol=crlf
-*.bat text eol=crlf
-*.vbs text eol=crlf
 *.go text eol=lf
 go.mod text eol=lf
 go.sum text eol=lf

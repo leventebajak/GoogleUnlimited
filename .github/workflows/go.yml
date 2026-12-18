@@ -32,25 +32,6 @@ jobs:
       - name: go vet
         run: go vet ./...
 
-      - name: DB written by google-unlimited.sh (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update && sudo apt-get install -y sqlite3
-          bash tests/make_db_fixture.sh "$RUNNER_TEMP/linux_watcher.db" "$RUNNER_TEMP/script_media"
-          echo "GU_LINUX_FIXTURE=$RUNNER_TEMP/linux_watcher.db" >> "$GITHUB_ENV"
-          echo "GU_SCRIPT_DB=$RUNNER_TEMP/linux_watcher.db" >> "$GITHUB_ENV"
-          echo "GU_SCRIPT_MEDIA=$RUNNER_TEMP/script_media" >> "$GITHUB_ENV"
-
-      - name: DB written by WatchAndUpload.ps1 (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $db = Join-Path $env:RUNNER_TEMP "windows_live.db"
-          $media = Join-Path $env:RUNNER_TEMP "script_media"
-          ./tests/make_db_fixture.ps1 -Output $db -KeepMedia $media
-          "GU_SCRIPT_DB=$db" >> $env:GITHUB_ENV
-          "GU_SCRIPT_MEDIA=$media" >> $env:GITHUB_ENV
-
       - name: Tests (including the end-to-end test)
         run: go test -count=1 ./...
 

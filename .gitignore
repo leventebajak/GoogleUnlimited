@@ -32,5 +32,14 @@ $RECYCLE.BIN/
 watcher_state.json
 watcher_state.json.tmp
 
-# Test fixtures (no personal data; regenerate with tests/make_db_fixture.*)
+.watcher.lock
+.watcher.pid
+
+# Build output
+/googleunlimited
+/googleunlimited.exe
+/build/
+/dist/
+
+# Test fixture: a gphotos.db written by the former PowerShell watcher (no personal data)
 !internal/store/testdata/*.db
