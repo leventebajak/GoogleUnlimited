@@ -99,7 +99,7 @@ Running `googleunlimited` without a command, or double-clicking it, opens a menu
 
 | Command | What it does |
 | :--- | :--- |
-| `run [dirs...]` | Watch in this window, with the live progress panel. Options: `--jobs N` (parallel uploads, 1–16, default 3), `--album NAME`, `--account EMAIL`, `--force-resync`, `--scan-threads N`. |
+| `run [dirs...]` | Watch in this window, with the live progress panel. Options: `--jobs N` (parallel uploads, 1–16, default 3), `--album NAME`, `--account EMAIL`, `--force-resync`, `--scan-threads N`, `--delete`/`-d` (see below). |
 | `start` | Run the watcher in the background, without a window. |
 | `stop` | Stop the background watcher; uploads in progress end with it. |
 | `status` | Totals, what the watcher is doing right now (scan progress, each upload with speed, time left), failed files and the retry queue. Warns if the watcher has not updated its state for 30 s. |
@@ -112,6 +112,8 @@ Running `googleunlimited` without a command, or double-clicking it, opens a menu
 | `version`, `help` | |
 
 `--home DIR` before the command uses another install folder.
+
+**Deleting files after upload** (`run --delete`, `start --delete`, or `-d`; the same as the scripts' `-Delete` / `--delete`): each file is deleted from this computer once Google has it (uploaded, or already in your library) and it is recorded in `gphotos.db`. A file that changed while it was uploading is kept and uploaded again; failed uploads are never deleted. `delete_from_host: true` in `gotohp.config` turns this on permanently, including for the start-on-login watcher. Deleted files are not moved to the Recycle Bin or Trash.
 
 All behaviour described in the rest of this README applies: watched folders and `watch_dirs.txt` (both `%VAR%` and `$VAR`/`${VAR}`/`~` work on every OS), the 39 supported formats, `.jfif` uploaded as a `.jpg` copy, links and junctions skipped while OneDrive/iCloud placeholders are allowed, the fast startup scan that starts uploading while it runs, the 15-minute safety sweep (and an immediate one when the folder watcher overflows), files still being written re-checked every 2 s for up to 90 s, the retry queue, permanent failures listed by `status` until the file changes, `delete_from_host`, `watcher_state.json`, and owner-only permissions on the database, state file and `gotohp.config`.
 

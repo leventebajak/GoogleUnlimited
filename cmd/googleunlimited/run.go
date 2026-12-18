@@ -75,6 +75,8 @@ func (c *cli) cmdRun(args []string, force bool) error {
 	account := fs.String("account", "", "account")
 	forceFlag := fs.Bool("force-resync", false, "upload everything again")
 	scanThreads := fs.Int("scan-threads", 0, "scan threads")
+	deleteFlag := fs.Bool("delete", false, "delete local files after a verified upload")
+	fs.BoolVar(deleteFlag, "d", false, "delete local files after a verified upload")
 	fs.Bool("background", false, "internal: started by `start`")
 	dirs, err := parseInterspersed(fs, args)
 	if err != nil {
@@ -113,6 +115,8 @@ func (c *cli) cmdRun(args []string, force bool) error {
 		up = uploader.NewGotohp(acc, force)
 		deleteFromHost = (&core.ConfigManager{}).GetSettings().DeleteFromHost
 	}
+	// --delete turns it on for this run; delete_from_host in gotohp.config always
+	deleteFromHost = deleteFromHost || *deleteFlag
 
 	lock, err := instance.Acquire(c.paths.Home, c.paths.Lock)
 	if errors.Is(err, instance.ErrRunning) {
@@ -164,7 +168,8 @@ func (c *cli) banner(dirs []string, jobs int, del bool, album string) {
 		c.con.Println(ui.Gray, "  Album: "+album)
 	}
 	if del {
-		c.con.Println(ui.Yellow, "  delete_from_host is on: unchanged files are deleted after upload")
+		c.con.Println(ui.Yellow, "  Delete after upload is ON: each file is deleted from this computer once")
+		c.con.Println(ui.Yellow, "  Google has it and it is recorded, unless it changed during the upload")
 	}
 	c.con.Println(ui.Cyan, "==========================================================")
 	c.con.Println("", "")

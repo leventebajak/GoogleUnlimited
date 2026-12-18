@@ -127,6 +127,8 @@ Watcher
       --album NAME         also add uploads to this album
       --account EMAIL      use this account (and make it the active one)
       --force-resync       upload every file again, even if recorded
+      --delete, -d         delete each file from this computer after its upload
+                           is verified and recorded (kept if it changed meanwhile)
       --scan-threads N     folder scanning threads (default: CPU cores, 2-8)
   start                  Start the watcher in the background (no window)
   stop                   Stop the background watcher (running uploads end with it)

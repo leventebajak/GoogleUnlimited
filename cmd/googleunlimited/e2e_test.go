@@ -61,23 +61,29 @@ func randomFile(t *testing.T, path string, size int, old bool) {
 	}
 }
 
+// fakeBinary builds the program with the fake uploader (or uses GU_E2E_BIN).
+func fakeBinary(t *testing.T, dir string) string {
+	t.Helper()
+	if pre := os.Getenv("GU_E2E_BIN"); pre != "" {
+		return pre // a binary built with -tags testfake (for running without a Go toolchain)
+	}
+	bin := filepath.Join(dir, "googleunlimited")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	build := exec.Command("go", "build", "-tags", "testfake", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	return bin
+}
+
 func TestEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("end-to-end test skipped in -short mode")
 	}
 	root := t.TempDir()
-	bin := filepath.Join(root, "googleunlimited")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	if pre := os.Getenv("GU_E2E_BIN"); pre != "" {
-		bin = pre // a binary built with -tags testfake (for running without a Go toolchain)
-	} else {
-		build := exec.Command("go", "build", "-tags", "testfake", "-o", bin, ".")
-		if out, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build: %v\n%s", err, out)
-		}
-	}
+	bin := fakeBinary(t, root)
 	home := filepath.Join(root, "install")
 	media := filepath.Join(root, "media")
 	os.MkdirAll(home, 0o755)
@@ -222,5 +228,72 @@ func TestEndToEnd(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("second run output lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+// run --delete: files Google has are deleted locally once recorded, at startup
+// and live; a failed upload is kept.
+func TestEndToEndDelete(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end test skipped in -short mode")
+	}
+	root := t.TempDir()
+	bin := fakeBinary(t, root)
+	home := filepath.Join(root, "install")
+	media := filepath.Join(root, "media")
+	os.MkdirAll(home, 0o755)
+	e := &e2e{t: t, bin: bin, home: home, env: append(os.Environ(), "GU_FAKE_UPLOAD=1")}
+	if err := os.WriteFile(filepath.Join(home, "watch_dirs.txt"), []byte(media+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := filepath.Join(media, "IMG_up.jpg")
+	known := filepath.Join(media, "known_photo.jpg")
+	refused := filepath.Join(media, "refuse_me.jpg")
+	randomFile(t, up, 300_000, true)
+	randomFile(t, known, 40_000, true)
+	randomFile(t, refused, 40_000, true)
+
+	cmd := exec.Command(bin, "--home", home, "run", "-d")
+	cmd.Env = e.env
+	outFile := filepath.Join(root, "run.log")
+	f, _ := os.Create(outFile)
+	cmd.Stdout, cmd.Stderr = f, f
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { e.run("stop"); cmd.Wait(); f.Close() })
+	output := func() string { b, _ := os.ReadFile(outFile); return string(b) }
+	e.waitFor("startup sync", 30*time.Second, func() bool {
+		return strings.Contains(output(), "Real-time watcher active")
+	})
+	if !strings.Contains(output(), "Delete after upload is ON") {
+		t.Errorf("banner does not say deletion is on:\n%s", output())
+	}
+	for _, p := range []string{up, known} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s was not deleted after upload (err=%v)", filepath.Base(p), err)
+		}
+	}
+	if _, err := os.Stat(refused); err != nil {
+		t.Errorf("refused file was deleted: %v", err)
+	}
+
+	live := filepath.Join(media, "live.jpg")
+	randomFile(t, live, 100_000, false)
+	e.waitFor("live file deleted", 30*time.Second, func() bool {
+		_, err := os.Stat(live)
+		return os.IsNotExist(err)
+	})
+	e.run("stop")
+	cmd.Wait()
+
+	logs := e.run("logs", "-n", "40")
+	for _, n := range []string{"IMG_up.jpg", "known_photo.jpg", "live.jpg"} {
+		if !strings.Contains(logs, "Deleted source after successful upload: "+n) {
+			t.Errorf("no deletion log for %s:\n%s", n, logs)
+		}
+	}
+	if s := e.run("status"); !strings.Contains(s, "Total Uploaded Files : 3") {
+		t.Errorf("deleted files are not recorded:\n%s", s)
 	}
 }
