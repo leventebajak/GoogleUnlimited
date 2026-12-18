@@ -15,7 +15,9 @@ ROOT="$(mktemp -d -t gu_fixture_XXXXXX)"
 INSTALL="$ROOT/install"
 MEDIA="$ROOT/media"
 WATCHER=""
-trap '[ -n "$WATCHER" ] && kill -9 "$WATCHER" 2>/dev/null; pkill -9 -f "$INSTALL/" 2>/dev/null; rm -rf "$ROOT"' EXIT
+# Every command in the trap must succeed: under set -e a failing one (pkill finding
+# nothing) would turn the script's exit status into 1
+trap '{ [ -n "$WATCHER" ] && kill -9 "$WATCHER"; } 2>/dev/null || true; pkill -9 -f "$INSTALL/" 2>/dev/null || true; rm -rf "$ROOT"' EXIT
 
 mkdir -p "$INSTALL" "$MEDIA" "$ROOT/bin"
 cp "$REPO_DIR/google-unlimited.sh" "$INSTALL/"

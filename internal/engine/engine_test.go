@@ -371,3 +371,30 @@ func TestStopCancelsRunningUpload(t *testing.T) {
 		return
 	}
 }
+
+// A folder event for a file that is already backed up and unchanged must not be
+// reported as "skipped" in the summary (CI on Windows and macOS saw such events).
+func TestEventForRecordedFileIsNotCountedAsSkipped(t *testing.T) {
+	h := newHarness(t)
+	known := h.file("known.jpg", 30_000)
+	fi, _ := os.Stat(known)
+	hash, _ := media.HashFile(known)
+	if err := h.db.SaveUpload(store.Upload{Path: known, MediaKey: "k", FileName: "known.jpg", Size: fi.Size(), Hash: hash, Ticks: media.Ticks(fi.ModTime())}); err != nil {
+		t.Fatal(err)
+	}
+	gone := filepath.Join(h.media, "vanished.jpg")
+	e := New(h.cfg, h.db, h.fake, ui.NewPlainConsole(h.out))
+	e.request(known, false) // live event
+	e.request(known, true)  // stale scan result
+	e.request(gone, false)  // file that disappeared: a real skip
+	e.fill()
+	if e.stats.QueuedFiles != 1 || e.stats.QueuedBytes != 0 {
+		t.Fatalf("queued %d files / %d bytes, want 1 / 0", e.stats.QueuedFiles, e.stats.QueuedBytes)
+	}
+	if got := summaryParts(e.stats); !strings.Contains(got, "1 skipped") {
+		t.Errorf("summary %q", got)
+	}
+	if len(e.jobs) != 0 {
+		t.Error("an upload was started for a recorded file")
+	}
+}

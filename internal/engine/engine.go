@@ -465,7 +465,8 @@ func (e *Engine) request(path string, preChecked bool) {
 type verdict int
 
 const (
-	vDrop verdict = iota
+	vDrop  verdict = iota
+	vKnown         // already recorded and unchanged: nothing to do, not part of the backlog
 	vWait
 	vStart
 )
@@ -512,7 +513,7 @@ func (e *Engine) prepare(r *request) (*entry, verdict) {
 		if r.preChecked {
 			// A scan result is stale if the file was uploaded since
 			if e.chk.RecordedUnchanged(p, fi.Size(), media.Ticks(fi.ModTime())) {
-				return nil, vDrop
+				return nil, vKnown
 			}
 		} else {
 			d, err := e.chk.Check(p, fi.Size(), media.Ticks(fi.ModTime()))
@@ -520,7 +521,7 @@ func (e *Engine) prepare(r *request) (*entry, verdict) {
 				if err := e.chk.Apply(d); err != nil {
 					e.Log("WARN", "Could not record "+fi.Name()+": "+err.Error())
 				}
-				return nil, vDrop
+				return nil, vKnown
 			}
 		}
 	}
@@ -556,6 +557,12 @@ func (e *Engine) fill() {
 			continue
 		}
 		delete(e.queued, key(r.path))
+		if v == vKnown {
+			// e.g. a folder event for a file that is already backed up: not a skipped file
+			e.stats.QueuedFiles--
+			e.stats.QueuedBytes -= r.length
+			continue
+		}
 		if v == vDrop {
 			// Dropped (already uploaded, vanished, still locked...): no longer part of the backlog
 			e.stats.DoneFiles++
