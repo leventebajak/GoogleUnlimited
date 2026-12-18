@@ -474,24 +474,28 @@ const (
 // prepare checks a queued file (New-UploadEntry).
 func (e *Engine) prepare(r *request) (*entry, verdict) {
 	p := r.path
-	if media.InModulesDir(p) || !media.IsMediaName(p) {
+	skip := func(why string) (*entry, verdict) {
+		e.Log("INFO", "Skipped "+filepath.Base(p)+": "+why)
 		return nil, vDrop
+	}
+	if media.InModulesDir(p) || !media.IsMediaName(p) {
+		return skip("not a supported media file")
 	}
 	fi, err := os.Stat(p)
 	if err != nil || fi.IsDir() {
 		e.removeRetry(p)
-		return nil, vDrop
+		return skip("no longer exists (moved or deleted)")
 	}
 	if media.IsLink(p) || media.IsLink(filepath.Dir(p)) {
-		return nil, vDrop
+		return skip("it is a link")
 	}
 	if e.flight[key(p)] {
-		return nil, vDrop
+		return skip("already being uploaded")
 	}
 	switch e.probe.Probe(p) {
 	case media.NotFound:
 		e.removeRetry(p)
-		return nil, vDrop
+		return skip("no longer exists (moved or deleted)")
 	case media.Wait:
 		now := e.Now()
 		if r.firstTry.IsZero() {
