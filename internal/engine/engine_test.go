@@ -86,6 +86,15 @@ func (h *harness) start() {
 	h.cancel = cancel
 	h.done = make(chan struct{})
 	go func() { h.eng.Run(ctx); close(h.done) }()
+	// Also stop it when a test fails early, before restoring package settings
+	done := h.done
+	h.t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+	})
 }
 
 func (h *harness) stop() {
@@ -257,9 +266,12 @@ func TestLiveFileAndNewFolder(t *testing.T) {
 
 func TestFileStillBeingWrittenDoesNotBlockOthers(t *testing.T) {
 	h := newHarness(t)
-	old := ReadyTimeout
+	oldTimeout, oldFlush := ReadyTimeout, RetryFlush
 	ReadyTimeout = 1500 * time.Millisecond
-	defer func() { ReadyTimeout = old }()
+	// Keep the recording in the retry queue until the test has checked it
+	RetryFlush = time.Hour
+	// Registered before h.start's cleanup, so it runs after the engine stopped
+	t.Cleanup(func() { ReadyTimeout, RetryFlush = oldTimeout, oldFlush })
 
 	h.start()
 	h.waitFor("watching", func() bool { return h.phase() == "watching" })
@@ -271,7 +283,9 @@ func TestFileStillBeingWrittenDoesNotBlockOthers(t *testing.T) {
 	}
 	stopWriting := make(chan struct{})
 	go func() {
-		tk := time.NewTicker(100 * time.Millisecond)
+		// Much faster than ReadyRecheck: every probe must see a new size. (On Linux
+		// the writer check skips this process, so the size is the only signal here.)
+		tk := time.NewTicker(10 * time.Millisecond)
 		defer tk.Stop()
 		for {
 			select {

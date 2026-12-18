@@ -243,7 +243,13 @@ func (e *Engine) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
-		case d := <-e.scanOut:
+		case d, ok := <-e.scanOut:
+			if !ok {
+				// The scanner closes its results before it reports done: a closed
+				// channel yields zero values (an empty path), so stop selecting it
+				e.scanOut = nil
+				continue
+			}
 			e.onScanResult(d)
 		case sum := <-e.scanDone:
 			e.onScanDone(sum)
@@ -370,9 +376,12 @@ func (e *Engine) onScanResult(d dedup.Decision) {
 }
 
 func (e *Engine) onScanDone(sum scan.Summary) {
-	// Results still buffered in the channel come first
-	for d := range e.scanOut {
-		e.onScanResult(d)
+	// Results still buffered in the channel come first (nil: already drained;
+	// ranging over a nil channel would block forever)
+	if e.scanOut != nil {
+		for d := range e.scanOut {
+			e.onScanResult(d)
+		}
 	}
 	e.scanActive = false
 	e.scanOut = nil
