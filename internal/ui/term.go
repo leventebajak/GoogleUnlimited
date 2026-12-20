@@ -17,6 +17,7 @@ type Console struct {
 	out        io.Writer
 	tty        bool
 	panelLines int
+	panel      []string // last panel drawn, redrawn after each permanent line
 }
 
 // NewConsole wraps f; colour and the panel are used when f is a terminal.
@@ -57,6 +58,7 @@ func (c *Console) Println(col Color, s string) {
 	defer c.mu.Unlock()
 	c.clearLocked()
 	fmt.Fprintln(c.out, c.paint(col, s))
+	c.drawLocked()
 }
 
 // Printf is Println with formatting.
@@ -82,6 +84,7 @@ func (c *Console) clearLocked() {
 func (c *Console) ClearPanel() {
 	c.mu.Lock()
 	c.clearLocked()
+	c.panel = nil
 	c.mu.Unlock()
 }
 
@@ -93,19 +96,26 @@ func (c *Console) Panel(lines []string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.clearLocked()
-	if len(lines) == 0 {
+	c.panel = append(c.panel[:0], lines...)
+	c.drawLocked()
+}
+
+func (c *Console) drawLocked() {
+	if len(c.panel) == 0 {
 		return
 	}
 	w := c.Width() - 1
 	if w < 40 {
 		w = 40
 	}
-	for i, l := range lines {
-		if len([]rune(l)) > w {
-			r := []rune(l)
-			lines[i] = string(r[:w-3]) + "..."
+	out := make([]string, len(c.panel))
+	for i, l := range c.panel {
+		l = strings.TrimRight(l, " ") // padding must not cause a cut
+		if r := []rune(l); len(r) > w {
+			l = string(r[:w-3]) + "..."
 		}
+		out[i] = l
 	}
-	io.WriteString(c.out, strings.Join(lines, "\n"))
-	c.panelLines = len(lines)
+	io.WriteString(c.out, strings.Join(out, "\n"))
+	c.panelLines = len(out)
 }

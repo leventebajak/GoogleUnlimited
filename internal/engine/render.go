@@ -48,6 +48,24 @@ func phaseOf(j *job) string {
 	return uploader.PhaseChecking
 }
 
+// Column widths of an upload row, fixed so the panel does not jump around.
+const (
+	nameWidth   = 28
+	detailWidth = 47 // "999.99 GB / 999.99 GB  99.9 MB/s  ~99h 59m left"
+)
+
+func fit(s string, w int) string {
+	r := []rune(s)
+	if len(r) > w {
+		return string(r[:w-3]) + "..."
+	}
+	return fmt.Sprintf("%-*s", w, s)
+}
+
+func row(bar, pct, name, detail string) string {
+	return fmt.Sprintf("  [%s] %4s  %s  %s", bar, pct, fit(name, nameWidth), fit(detail, detailWidth))
+}
+
 func jobLine(j *job) string {
 	total := float64(j.e.size)
 	if total < 1 {
@@ -67,16 +85,26 @@ func jobLine(j *job) string {
 	case uploader.PhaseFinishing:
 		detail = "finishing..."
 	default:
-		detail = ui.Bytes(sent) + " / " + ui.Bytes(total)
+		detail = fmt.Sprintf("%9s / %-9s", ui.Bytes(sent), ui.Bytes(total))
 		if j.speed > ui.KB {
-			detail += "  " + ui.Bytes(j.speed) + "/s  " + ui.Remaining((total-sent)/j.speed)
+			detail += fmt.Sprintf("  %11s  %s", ui.Bytes(j.speed)+"/s", ui.Remaining((total-sent)/j.speed))
 		}
 	}
-	name := j.e.name
-	if r := []rune(name); len(r) > 28 {
-		name = string(r[:25]) + "..."
+	return row(bar, fmt.Sprintf("%.0f%%", ratio*100), j.e.name, detail)
+}
+
+// slotLines is one row per upload slot, idle slots included, so the panel
+// keeps its height while uploads start and finish.
+func slotLines(slots int, jobs map[int]*job) []string {
+	lines := make([]string, slots)
+	for i := range lines {
+		if j := jobs[i]; j != nil {
+			lines[i] = jobLine(j)
+		} else {
+			lines[i] = row(strings.Repeat(" ", barWidth), "", "waiting for a file", "")
+		}
 	}
-	return fmt.Sprintf("  [%s] %3.0f%%  %-28s  %s", bar, ratio*100, name, detail)
+	return lines
 }
 
 func (e *Engine) backlog() (doneBytes, allBytes int64, speed float64) {
@@ -107,6 +135,21 @@ func (e *Engine) backlogLine() string {
 	return line
 }
 
+// panelVisible: while uploading, scanning or with a file ready to go next, so
+// the panel does not vanish between two uploads.
+func (e *Engine) panelVisible(scanning bool) bool {
+	if len(e.jobs) > 0 || scanning {
+		return true
+	}
+	now := e.Now()
+	for _, r := range e.queue {
+		if !r.notBefore.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
 // render draws the live panel (terminal) or a plain progress line every 15 s.
 func (e *Engine) render(force bool) {
 	now := e.Now()
@@ -117,20 +160,16 @@ func (e *Engine) render(force bool) {
 	e.sample()
 
 	scanning := e.scanActive && e.scanner.Checked.Load() > 0
-	if len(e.jobs) == 0 && !scanning {
+	if !e.panelVisible(scanning) {
 		e.con.ClearPanel()
 		return
 	}
-	var lines []string
+	// always one status line plus one row per slot: a steady panel
+	status := e.backlogLine()
 	if scanning {
-		lines = append(lines, fmt.Sprintf("  Scanning: %d files checked, %d new so far", e.scanner.Checked.Load(), e.scanner.Found.Load()))
+		status = fmt.Sprintf("  Scanning: %d files checked, %d new so far |%s", e.scanner.Checked.Load(), e.scanner.Found.Load(), strings.TrimPrefix(status, " "))
 	}
-	if e.stats.QueuedFiles > 1 && len(e.jobs) > 0 {
-		lines = append(lines, e.backlogLine())
-	}
-	for _, j := range e.sortedJobs() {
-		lines = append(lines, jobLine(j))
-	}
+	lines := append([]string{status}, slotLines(e.slots, e.jobs)...)
 	if e.con.IsTerminal() {
 		e.con.Panel(lines)
 		return
