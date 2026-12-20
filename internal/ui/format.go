@@ -50,4 +50,6 @@ const (
 	Cyan   Color = "\x1b[36m"
 	Gray   Color = "\x1b[90m"
 	White  Color = "\x1b[97m"
+
+	Reverse Color = "\x1b[7m" // swap fg/bg, for the highlighted menu row
 )

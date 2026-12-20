@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 
@@ -42,19 +43,15 @@ func (c *cli) menuState() menuState {
 	return s
 }
 
-// mainMenuLines is the main menu: title, status header, then the choices.
-func mainMenuLines(s menuState) []string {
-	watcher, first := "stopped", "[1] Start in the background"
+// mainHeaderPlain is the title and status block shown above the main menu.
+func mainHeaderPlain(s menuState) []string {
+	watcher := "stopped"
 	if s.Running {
-		watcher, first = "running in the background", "[1] Stop the background watcher"
+		watcher = "running in the background"
 	}
 	account := s.Account
 	if account == "" {
 		account = "none — sign in under Google accounts"
-	}
-	autostart := "[7] Turn auto-start on"
-	if s.AutoStart {
-		autostart = "[7] Turn auto-start off"
 	}
 	return []string{
 		"  Google Unlimited  " + s.Version,
@@ -63,16 +60,39 @@ func mainMenuLines(s menuState) []string {
 		fmt.Sprintf("  Folders     %d watched", s.Folders),
 		"  Auto-start  " + onOff(s.AutoStart),
 		"",
-		"  " + first,
-		"  [2] Run in this window",
-		"  [3] Backup status",
-		"  [4] Activity log",
-		"  [5] Watched folders",
-		"  [6] Google accounts",
-		"  " + autostart,
-		"  [8] More: re-scan, preferences",
-		"  [0] Exit",
 	}
+}
+
+// mainMenuItems are the selectable choices of the main menu.
+func mainMenuItems(s menuState) []ui.MenuItem {
+	first := "[1] Start in the background"
+	if s.Running {
+		first = "[1] Stop the background watcher"
+	}
+	autostart := "[7] Turn auto-start on"
+	if s.AutoStart {
+		autostart = "[7] Turn auto-start off"
+	}
+	return []ui.MenuItem{
+		{Key: '1', Label: first},
+		{Key: '2', Label: "[2] Run in this window"},
+		{Key: '3', Label: "[3] Backup status"},
+		{Key: '4', Label: "[4] Activity log"},
+		{Key: '5', Label: "[5] Watched folders"},
+		{Key: '6', Label: "[6] Google accounts"},
+		{Key: '7', Label: autostart},
+		{Key: '8', Label: "[8] More: re-scan, preferences"},
+		{Key: '0', Label: "[0] Exit"},
+	}
+}
+
+// mainMenuLines is the numbered main menu used when stdin is not interactive.
+func mainMenuLines(s menuState) []string {
+	lines := mainHeaderPlain(s)
+	for _, it := range mainMenuItems(s) {
+		lines = append(lines, "  "+it.Label)
+	}
+	return lines
 }
 
 func (c *cli) printMenu(lines []string) {
@@ -92,12 +112,46 @@ func (c *cli) printMenu(lines []string) {
 	c.con.Println(ui.Cyan, rule)
 }
 
+// headerLines colours a plain header block (and an "" line becomes a rule) the
+// way printMenu does, for the interactive arrow menu, and appends a key hint.
+func headerLines(plain []string, hint string) []string {
+	out := []string{string(ui.Cyan) + rule + string(ui.Reset)}
+	for i, l := range plain {
+		switch {
+		case l == "":
+			out = append(out, string(ui.Cyan)+rule+string(ui.Reset))
+		case i == 0:
+			out = append(out, string(ui.Green)+l+string(ui.Reset))
+		default:
+			out = append(out, string(ui.Gray)+l+string(ui.Reset))
+		}
+	}
+	return append(out, string(ui.Gray)+"  "+hint+string(ui.Reset))
+}
+
+const navHint = "Up/Down move   Enter select   Esc %s   (number keys work too)"
+
+// pick returns the chosen item's shortcut key. On an interactive terminal it uses
+// the arrow-key menu (Esc returns "0", i.e. exit or back); otherwise it prints
+// the numbered menu and reads a typed choice.
+func (c *cli) pick(plainLines, header []string, items []ui.MenuItem) string {
+	if isTerminal() && c.con.IsTerminal() {
+		clearScreen()
+		if r, ok := c.con.Select(header, items, os.Stdin); ok {
+			return string(r)
+		}
+		return "0"
+	}
+	c.printMenu(plainLines)
+	return prompt("Select an option: ")
+}
+
 func (c *cli) menu() error {
 	for {
-		clearScreen()
-		c.printMenu(mainMenuLines(c.menuState()))
+		s := c.menuState()
+		header := headerLines(mainHeaderPlain(s), fmt.Sprintf(navHint, "exit"))
 		var err error
-		switch prompt("Select an option: ") {
+		switch c.pick(mainMenuLines(s), header, mainMenuItems(s)) {
 		case "0", "q", "Q":
 			return nil
 		case "1":
@@ -156,19 +210,30 @@ func onOff(b bool) string {
 	return "off"
 }
 
-// moreMenuLines is the More menu: the two saved preferences and rare actions.
-func moreMenuLines(p uploader.Prefs) []string {
-	return []string{
-		"  More",
-		"  [1] Set date from file name: " + onOff(p.SetDateFromFilename),
-		"      use dates like IMG_20240131_... instead of the file's modified time",
-		"  [2] Delete after upload: " + onOff(p.DeleteAfterUpload),
-		"      remove local files once Google has them",
-		fmt.Sprintf("  [3] Parallel uploads: %d", p.ParallelUploads),
-		fmt.Sprintf("      how many files upload at once (%d-%d)", uploader.MinParallel, uploader.MaxParallel),
-		"  [4] Re-scan and upload everything again",
-		"  [0] Back",
+// moreMenuItems is the More menu: the saved preferences and the rare actions.
+func moreMenuItems(p uploader.Prefs) []ui.MenuItem {
+	return []ui.MenuItem{
+		{Key: '1', Label: "[1] Set date from file name: " + onOff(p.SetDateFromFilename),
+			Desc: "use dates like IMG_20240131_... instead of the file's modified time"},
+		{Key: '2', Label: "[2] Delete after upload: " + onOff(p.DeleteAfterUpload),
+			Desc: "remove local files once Google has them"},
+		{Key: '3', Label: fmt.Sprintf("[3] Parallel uploads: %d", p.ParallelUploads),
+			Desc: fmt.Sprintf("how many files upload at once (%d-%d)", uploader.MinParallel, uploader.MaxParallel)},
+		{Key: '4', Label: "[4] Re-scan and upload everything again"},
+		{Key: '0', Label: "[0] Back"},
 	}
+}
+
+// moreMenuLines is the numbered More menu used when stdin is not interactive.
+func moreMenuLines(p uploader.Prefs) []string {
+	lines := []string{"  More"}
+	for _, it := range moreMenuItems(p) {
+		lines = append(lines, "  "+it.Label)
+		if it.Desc != "" {
+			lines = append(lines, "      "+it.Desc)
+		}
+	}
+	return lines
 }
 
 // togglePref flips preference which (1 = date from file name, 2 = delete
@@ -203,11 +268,10 @@ func (c *cli) moreMenu() error {
 		return err
 	}
 	for {
-		clearScreen()
 		p := uploader.LoadPrefs()
-		c.printMenu(moreMenuLines(p))
+		header := headerLines([]string{"  More"}, fmt.Sprintf(navHint, "back"))
 		var err error
-		switch choice := prompt("Select an option: "); choice {
+		switch choice := c.pick(moreMenuLines(p), header, moreMenuItems(p)); choice {
 		case "0", "q", "Q", "":
 			return nil
 		case "1", "2", "3":

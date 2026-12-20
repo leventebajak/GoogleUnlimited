@@ -131,6 +131,8 @@ Running `googleunlimited` without a command, or double-clicking it, opens a menu
 ==========================================================
 ```
 
+Move the highlight with the **arrow keys** (or `k`/`j`), choose with **Enter**, and leave with **Esc** (exit on the main menu, back in **More**). The **number keys** still jump straight to a choice. The same keys work in **More**. When the program is not run from an interactive terminal it prints the numbered list and reads a typed number instead.
+
 **More** holds the saved preferences and the rare actions:
 
 | Choice | What it does |
