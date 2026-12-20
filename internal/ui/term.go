@@ -35,12 +35,21 @@ func NewPlainConsole(w io.Writer) *Console { return &Console{out: w} }
 // IsTerminal reports whether the panel and colours are used.
 func (c *Console) IsTerminal() bool { return c.tty }
 
+// termSize is the terminal's columns and rows (0 when unknown); a variable so
+// tests can pretend to be a small terminal.
+var termSize = func(c *Console) (int, int) {
+	if f, ok := c.out.(*os.File); ok && c.tty {
+		if w, h, err := term.GetSize(int(f.Fd())); err == nil {
+			return w, h
+		}
+	}
+	return 0, 0
+}
+
 // Width is the terminal width (100 when unknown).
 func (c *Console) Width() int {
-	if f, ok := c.out.(*os.File); ok && c.tty {
-		if w, _, err := term.GetSize(int(f.Fd())); err == nil && w > 0 {
-			return w
-		}
+	if w, _ := termSize(c); w > 0 {
+		return w
 	}
 	return 100
 }
@@ -108,8 +117,13 @@ func (c *Console) drawLocked() {
 	if w < 40 {
 		w = 40
 	}
-	out := make([]string, len(c.panel))
-	for i, l := range c.panel {
+	rows := c.panel
+	// a panel taller than the terminal cannot be erased; keep the top part
+	if _, h := termSize(c); h > 1 && len(rows) > h-1 {
+		rows = rows[:h-1]
+	}
+	out := make([]string, len(rows))
+	for i, l := range rows {
 		l = strings.TrimRight(l, " ") // padding must not cause a cut
 		if r := []rune(l); len(r) > w {
 			l = string(r[:w-3]) + "..."

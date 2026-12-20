@@ -36,10 +36,26 @@ func SavePrefs(p Prefs) error {
 	if p.ParallelUploads < MinParallel || p.ParallelUploads > MaxParallel {
 		return fmt.Errorf("parallel uploads must be %d-%d", MinParallel, MaxParallel)
 	}
+	if core.ConfigPath == "" {
+		return fmt.Errorf("no config loaded") // LoadAccounts first
+	}
+	// start from the file as it is now: another window may have changed it
+	if err := core.LoadConfig(core.ConfigPath); err != nil {
+		return err
+	}
+	// write only what changed, so untouched values (such as an upload_threads
+	// outside 1-16 set in gotohp's own app) stay as they are
+	cur := LoadPrefs()
 	cm := &core.ConfigManager{}
-	cm.SetUploadThreads(p.ParallelUploads)
-	cm.SetSetDateFromFilename(p.SetDateFromFilename)
-	cm.SetDeleteFromHost(p.DeleteAfterUpload)
+	if p.ParallelUploads != cur.ParallelUploads {
+		cm.SetUploadThreads(p.ParallelUploads)
+	}
+	if p.SetDateFromFilename != cur.SetDateFromFilename {
+		cm.SetSetDateFromFilename(p.SetDateFromFilename)
+	}
+	if p.DeleteAfterUpload != cur.DeleteAfterUpload {
+		cm.SetDeleteFromHost(p.DeleteAfterUpload)
+	}
 	if err := core.LoadConfig(core.ConfigPath); err != nil {
 		return err
 	}

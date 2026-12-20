@@ -135,19 +135,10 @@ func (e *Engine) backlogLine() string {
 	return line
 }
 
-// panelVisible: while uploading, scanning or with a file ready to go next, so
-// the panel does not vanish between two uploads.
+// panelVisible: while uploading, scanning or with files queued (including
+// ones still being written), so the panel does not vanish between uploads.
 func (e *Engine) panelVisible(scanning bool) bool {
-	if len(e.jobs) > 0 || scanning {
-		return true
-	}
-	now := e.Now()
-	for _, r := range e.queue {
-		if !r.notBefore.After(now) {
-			return true
-		}
-	}
-	return false
+	return len(e.jobs) > 0 || scanning || len(e.queue) > 0
 }
 
 // render draws the live panel (terminal) or a plain progress line every 15 s.

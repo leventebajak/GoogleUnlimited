@@ -67,9 +67,10 @@ func TestPanelStaysWhileFilesWait(t *testing.T) {
 	if e.panelVisible(false) {
 		t.Fatal("idle watcher should show no panel")
 	}
-	e.queue = []*request{{path: "retry.jpg", notBefore: now.Add(time.Hour)}}
-	if e.panelVisible(false) {
-		t.Fatal("a file waiting for a later retry should not keep the panel up")
+	// a file still being copied in is re-checked later; the panel stays up
+	e.queue = []*request{{path: "copying.mov", notBefore: now.Add(2 * time.Second)}}
+	if !e.panelVisible(false) {
+		t.Fatal("panel hidden while a file is still being written")
 	}
 	e.queue = []*request{{path: "next.jpg"}}
 	if !e.panelVisible(false) {
