@@ -6,6 +6,7 @@ import (
 
 	"googleunlimited/internal/app"
 	"googleunlimited/internal/instance"
+	"googleunlimited/internal/secure"
 	"googleunlimited/internal/service"
 	"googleunlimited/internal/ui"
 	"googleunlimited/internal/uploader"
@@ -42,12 +43,6 @@ func (c *cli) menuState() menuState {
 
 // mainMenuLines is the main menu: title, status header, then the choices.
 func mainMenuLines(s menuState) []string {
-	onOff := func(b bool) string {
-		if b {
-			return "on"
-		}
-		return "off"
-	}
 	watcher, first := "stopped", "[1] Start in the background"
 	if s.Running {
 		watcher, first = "running in the background", "[1] Stop the background watcher"
@@ -152,5 +147,83 @@ func (c *cli) report(err error) {
 	}
 }
 
-// moreMenu is filled in with the More menu.
-func (c *cli) moreMenu() error { return nil }
+func onOff(b bool) string {
+	if b {
+		return "on"
+	}
+	return "off"
+}
+
+// moreMenuLines is the More menu: the two saved preferences and rare actions.
+func moreMenuLines(p uploader.Prefs) []string {
+	return []string{
+		"  More",
+		"  [1] Set date from file name: " + onOff(p.SetDateFromFilename),
+		"      use dates like IMG_20240131_... instead of the file's modified time",
+		"  [2] Delete after upload: " + onOff(p.DeleteAfterUpload),
+		"      remove local files once Google has them",
+		"  [3] Re-scan and upload everything again",
+		"  [4] Check for updates",
+		"  [0] Back",
+	}
+}
+
+// togglePref flips preference which (1 = date from file name, 2 = delete
+// after upload) and saves it. Turning deletion on needs ask to say yes.
+func (c *cli) togglePref(p uploader.Prefs, which int, ask func(string) bool) (uploader.Prefs, error) {
+	switch which {
+	case 1:
+		p.SetDateFromFilename = !p.SetDateFromFilename
+	case 2:
+		if !p.DeleteAfterUpload && !ask("Delete local files once Google Photos has them?") {
+			return p, nil
+		}
+		p.DeleteAfterUpload = !p.DeleteAfterUpload
+	default:
+		return p, nil
+	}
+	return p, uploader.SavePrefs(p)
+}
+
+func (c *cli) moreMenu() error {
+	if err := uploader.LoadAccounts(c.paths.Config); err != nil {
+		return err
+	}
+	for {
+		clearScreen()
+		p := uploader.LoadPrefs()
+		c.printMenu(moreMenuLines(p))
+		var err error
+		switch choice := prompt("Select an option: "); choice {
+		case "0", "q", "Q", "":
+			return nil
+		case "1", "2":
+			var np uploader.Prefs
+			np, err = c.togglePref(p, int(choice[0]-'0'), confirm)
+			secure.OwnerOnly(c.paths.Config)
+			if err != nil {
+				break
+			}
+			if np == p || instance.Running(c.paths.Lock) == 0 {
+				continue
+			}
+			c.con.Println(ui.Yellow, "The running watcher picks this up when it next starts.")
+			if !confirm("Restart it now?") {
+				continue
+			}
+			if err = c.cmdStop(); err == nil {
+				err = c.cmdStart(nil)
+			}
+		case "3":
+			if confirm("Upload every file in the watched folders again, even ones already backed up?") {
+				err = c.cmdRun(nil, true)
+			}
+		case "4":
+			err = c.cmdUpdate(nil)
+		default:
+			continue
+		}
+		c.report(err)
+		c.waitEnter()
+	}
+}
