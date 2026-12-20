@@ -15,9 +15,7 @@
 - [Folders and Supported Media](#folders-and-supported-media)
 - [How Uploads Work](#how-uploads-work)
 - [Running in the Background](#running-in-the-background)
-- [Upgrading from the Script Version](#upgrading-from-the-script-version)
 - [Data Storage, Privacy, and Security](#data-storage-privacy-and-security)
-- [Troubleshooting](#troubleshooting)
 - [Building from Source](#building-from-source)
 - [Limitations and Disclaimer](#limitations-and-disclaimer)
 - [Credits and License](#credits-and-license)
@@ -52,15 +50,15 @@ The upload code of [`gotohp`](https://github.com/xob0t/gotohp) (MIT licensed) is
 
 ## Install
 
-1. Download the archive for your system from the project's **Releases** page, together with `SHA256SUMS`:
+1. Download the archive for your system (always the latest release), together with [`SHA256SUMS`](https://github.com/leventebajak/GoogleUnlimited/releases/latest/download/SHA256SUMS):
 
    | System | Archive |
    | :--- | :--- |
-   | Windows 10/11 (64-bit) | `googleunlimited_windows_amd64.zip` |
-   | Linux x86_64 | `googleunlimited_linux_amd64.tar.gz` |
-   | Linux ARM64 (Raspberry Pi 4/5, ...) | `googleunlimited_linux_arm64.tar.gz` |
-   | macOS Apple Silicon | `googleunlimited_darwin_arm64.tar.gz` |
-   | macOS Intel | `googleunlimited_darwin_amd64.tar.gz` |
+   | Windows 10/11 (64-bit) | [`googleunlimited_windows_amd64.zip`](https://github.com/leventebajak/GoogleUnlimited/releases/latest/download/googleunlimited_windows_amd64.zip) |
+   | Linux x86_64 | [`googleunlimited_linux_amd64.tar.gz`](https://github.com/leventebajak/GoogleUnlimited/releases/latest/download/googleunlimited_linux_amd64.tar.gz) |
+   | Linux ARM64 (Raspberry Pi 4/5, ...) | [`googleunlimited_linux_arm64.tar.gz`](https://github.com/leventebajak/GoogleUnlimited/releases/latest/download/googleunlimited_linux_arm64.tar.gz) |
+   | macOS Apple Silicon | [`googleunlimited_darwin_arm64.tar.gz`](https://github.com/leventebajak/GoogleUnlimited/releases/latest/download/googleunlimited_darwin_arm64.tar.gz) |
+   | macOS Intel | [`googleunlimited_darwin_amd64.tar.gz`](https://github.com/leventebajak/GoogleUnlimited/releases/latest/download/googleunlimited_darwin_amd64.tar.gz) |
 
 2. Check the download:
    ```bash
@@ -239,24 +237,6 @@ Extensions are matched case-insensitively:
 
 ---
 
-## Upgrading from the Script Version
-
-Earlier versions were a PowerShell script (`GoogleUnlimited.bat` / `WatchAndUpload.ps1`) and a bash script (`google-unlimited.sh`). `googleunlimited` uses the same files in the same folder, so nothing is uploaded again:
-
-1. Stop the old watcher: `GoogleUnlimited.bat stop` or `./google-unlimited.sh stop`. `googleunlimited` will not start while an old watcher is still running in the same folder.
-2. Put `googleunlimited` into that folder. It uses the existing `gphotos.db`, `gotohp.config` and `watch_dirs.txt`; recorded files are recognised mostly without even being read.
-3. If the old version started on login, run `googleunlimited enable`. It replaces the old entry (same shortcut, service and agent names).
-4. The old scripts, the bundled `gotohp` binaries and the `Modules` folder can then be deleted.
-
-What is different from the scripts:
-- Real upload progress on every OS (macOS showed an estimate before), and no batching: each worker signs in once and reuses the connection.
-- Files added during a long first sync are no longer missed, because the watcher starts before the scan.
-- `--album NAME` creates the album once; the scripts created a new album with the same name on every upload run.
-- Formats Google Photos rejects fail at once instead of after 3 attempts.
-- Updates come from GitHub releases with checksums instead of a git pull or a script download.
-
----
-
 ## Data Storage, Privacy, and Security
 
 Everything lives in the install folder:
@@ -271,97 +251,11 @@ Everything lives in the install folder:
 
 If an older version stored `gotohp.config` in your user configuration folder, it is still found there.
 
-### Database layout (`gphotos.db`)
-
-SQLite in WAL mode:
-
-```sql
--- Uploaded media files
-CREATE TABLE uploads (
-    path         TEXT PRIMARY KEY,
-    media_key    TEXT,
-    uploaded_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-    file_name    TEXT,
-    file_size    INTEGER,
-    content_hash TEXT,              -- SHA-256, lowercase hex
-    -- Last-modified time when uploaded, in UTC ticks (100 ns since 0001-01-01).
-    -- Scans skip files whose path, size and timestamp still match.
-    last_write_ticks INTEGER
-);
-
--- Files that failed 3 times or that Google refused; skipped until the file changes
-CREATE TABLE failed_uploads (
-    path             TEXT PRIMARY KEY,
-    file_size        INTEGER,
-    last_write_ticks INTEGER,
-    reason           TEXT,
-    failed_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-);
-
--- Files waiting for another attempt
-CREATE TABLE retry_queue (
-    path         TEXT PRIMARY KEY,
-    attempts     INTEGER NOT NULL DEFAULT 0,
-    last_attempt TEXT
-);
-
--- Album made for --album NAME
-CREATE TABLE albums (
-    name       TEXT PRIMARY KEY,
-    album_key  TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
-);
-
--- Activity log (entries older than 30 days are removed)
-CREATE TABLE logs (
-    id        INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL DEFAULT (datetime('now','localtime')),
-    level     TEXT NOT NULL,
-    message   TEXT NOT NULL
-);
-```
-
-Deleting `gphotos.db` resets your upload history: every file is then checked again (Google still recognises photos it already has).
-
 ### Privacy and network destinations
 
 - GoogleUnlimited connects only to Google, for sign-in and uploads, and to GitHub, when you run `update`. There is no telemetry and no relay server.
 - Credentials stay in `gotohp.config`. Tokens are entered with hidden input, and error text is cleaned of tokens before it is logged or shown.
 - On macOS and Linux these files are created with mode `600`; on Windows, only your user account gets access.
-
----
-
-## Troubleshooting
-
-### "ACTION REQUIRED: No Google Account Logged In!"
-No account is configured or none is active. [Sign in](#sign-in-to-google-photos) with `googleunlimited creds add`, then check that `googleunlimited creds list` marks one account with `*`.
-
-### "Another instance is already running"
-A watcher already runs for this install folder (possibly an old script watcher). `googleunlimited status` shows it; `googleunlimited stop` ends it. For an old script watcher, use the old `stop` command.
-
-### File locked or still downloading
-Nothing to do: such files wait in the queue and are uploaded once the writing program is done. If one keeps waiting for more than 90 seconds it moves to the retry queue and is tried again every 30 seconds.
-
-### macOS: "cannot be opened" or folders not watched
-Remove the quarantine flag (`xattr -d com.apple.quarantine googleunlimited`). To watch Downloads, Desktop, Documents or external drives, give your terminal (or the program) **Full Disk Access** in **System Settings → Privacy & Security**.
-
-### Checking what happened
-`googleunlimited logs -n 100` shows recent activity, including every skipped file with its reason; `googleunlimited status` lists failed files and the retry queue. Do not delete `gphotos.db` to fix minor problems: it resets your upload history.
-
-### Antivirus warnings
-Some antivirus programs flag unsigned programs that talk to Google's mobile upload endpoints as a device would. If yours does, compare the file with `SHA256SUMS` from the release page, or build it yourself from source (see below), and then allow it in your antivirus.
-
-### Video streaming, seeking and Android TV playback
-- **Symptom:** when streaming backed-up videos to an external player on Android TV (Kodi, Nova Video Player, VLC), seeking fails or a partly watched video starts from the beginning.
-- **Cause:** Google Photos' original-quality download endpoints do not support HTTP `Range:` requests (206 Partial Content). The Google Photos apps can seek because they play lower-resolution transcoded streams (without secondary audio tracks, Dolby/DTS audio or subtitles).
-- **Workarounds:**
-  - **Rclone WebDAV with a full VFS cache:**
-    ```bash
-    rclone serve webdav gphotos: --vfs-cache-mode full --vfs-read-chunk-size 32M --vfs-read-chunk-size-limit 2G
-    ```
-    Rclone downloads the requested chunks itself and answers the player's range requests locally.
-  - **[AList](https://github.com/alist-org/alist)** with Google Photos as storage and WebDAV streaming through its local proxy.
-  - **Player-side caching:** in Kodi, set `<buffermode>1</buffermode>` in `advancedsettings.xml`; in Nova Video Player, enable **Cache to disk**.
 
 ---
 
@@ -394,5 +288,3 @@ The built-in gotohp code is in `third_party/gotohp` (see `VENDORED.md` there). `
 
 - **Google Photos engine:** [`xob0t/gotohp`](https://github.com/xob0t/gotohp) by [xob0t](https://github.com/xob0t) (MIT License). The copy built into `googleunlimited` is in `third_party/gotohp` with its license.
 - **SQLite:** [`modernc.org/sqlite`](https://gitlab.com/cznic/sqlite), a pure-Go SQLite.
-- **Issues and contributions:** report bugs, suggest improvements or submit pull requests on GitHub:  
-  👉 **[GoogleUnlimited Issue Tracker](https://github.com/shishir0x/GoogleUnlimited/issues)**
