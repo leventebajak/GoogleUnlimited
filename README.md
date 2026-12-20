@@ -109,27 +109,39 @@ googleunlimited creds remove user@gmail.com
 
 ## Commands
 
-Running `googleunlimited` without a command, or double-clicking it, opens a menu with all of these:
+Running `googleunlimited` without a command, or double-clicking it, opens a menu. The header shows the current state, and the first and seventh choices switch with it (Start/Stop, auto-start on/off):
 
 ```text
 ==========================================================
-  *  Google Unlimited Photos Auto-Sync (v1.0.0)
-  Watcher: stopped
+  Google Unlimited  v1.0.0
+  Watcher     stopped
+  Account     name@gmail.com
+  Folders     3 watched
+  Auto-start  off
 ==========================================================
-  [1] Start Live Watcher (in this window)
-  [2] Start Background Watcher (no window)
-  [3] Check Backup Status
-  [4] View Activity Logs
-  [5] Enable Auto-Start on Login
-  [6] Disable Auto-Start on Login
-  [7] Stop Background Watcher
-  [8] Manage Watched Folders
-  [9] Manage Google Accounts
-  [10] Force Re-scan & Sync All Media
-  [11] Check / Update Application
+  [1] Start in the background
+  [2] Run in this window
+  [3] Backup status
+  [4] Activity log
+  [5] Watched folders
+  [6] Google accounts
+  [7] Turn auto-start on
+  [8] More: re-scan, preferences, updates
   [0] Exit
 ==========================================================
 ```
+
+**More** holds the saved preferences and the rare actions:
+
+| Choice | What it does |
+| :--- | :--- |
+| Set date from file name | Use the date in names like `IMG_20240131_...` instead of the file's modified time (`set_date_from_filename`). |
+| Delete after upload | Remove local files once Google has them (`delete_from_host`; asks before turning on). |
+| Parallel uploads | How many files upload at once, 1–16 (`upload_threads`, default 3). |
+| Re-scan and upload everything again | Same as `resync`; asks first. |
+| Check for updates | Same as `update`. |
+
+The preferences are stored under `preferences` in `gotohp.config`. A running watcher picks up a change when it next starts; the menu offers to restart it.
 
 | Command | What it does |
 | :--- | :--- |
@@ -149,7 +161,7 @@ Options of `run` and `start`:
 
 | Option | Meaning |
 | :--- | :--- |
-| `--jobs N`, `-j N` | Parallel uploads, 1–16 (default 3). |
+| `--jobs N`, `-j N` | Parallel uploads, 1–16 (default: the saved **Parallel uploads** setting, 3 unless changed). |
 | `--album NAME`, `-a NAME` | Also add every upload to this album. It is created once and reused on later runs. |
 | `--account EMAIL` | Upload to this account (and make it the active one). |
 | `--delete`, `-d` | Delete each file from this computer after its upload is verified (see below). |
@@ -158,7 +170,7 @@ Options of `run` and `start`:
 
 `--home DIR` before the command uses another install folder.
 
-**Deleting files after upload** (`--delete`, or `delete_from_host: true` under `preferences` in `gotohp.config` to make it permanent, including for the start-on-login watcher): each file is deleted from this computer once Google has it (uploaded, or already in your library) and it is recorded in `gphotos.db`. A file that changed while it was uploading is kept and uploaded again, and failed uploads are never deleted. Deleted files do **not** go to the Recycle Bin or Trash.
+**Deleting files after upload** (`--delete`, or **More > Delete after upload** / `delete_from_host: true` under `preferences` in `gotohp.config` to make it permanent, including for the start-on-login watcher): each file is deleted from this computer once Google has it (uploaded, or already in your library) and it is recorded in `gphotos.db`. A file that changed while it was uploading is kept and uploaded again, and failed uploads are never deleted. Deleted files do **not** go to the Recycle Bin or Trash.
 
 ---
 
@@ -206,7 +218,7 @@ Extensions are matched case-insensitively:
 ## How Uploads Work
 
 - **Startup:** the live watcher starts first, then every watched folder is scanned. New files are queued as they are found, so uploads begin during the scan. The startup sync ends with a summary such as *"8 uploaded (24.0 MB), 1 already in your library"*; any skipped file has a log line with the reason.
-- **Progress:** in a terminal a panel redrawn in place shows the backlog (files, size, time left, files waiting) and one bar per running upload: "checking library", the bytes sent, then "finishing". When the output is not a terminal (background, systemd, launchd, a log file) a plain progress line is printed every 15 seconds instead.
+- **Progress:** in a terminal a panel redrawn in place shows the backlog (files, size, time left, files waiting) and one row per upload slot: "checking library", the bytes sent, then "finishing"; idle slots say "waiting for a file". Its height and columns stay fixed, and log lines appear above it without hiding it. When the output is not a terminal (background, systemd, launchd, a log file) a plain progress line is printed every 15 seconds instead.
 - **`status` while running:** the watcher rewrites `watcher_state.json` every 2 seconds; `status` shows the current phase, scan progress, running uploads with speed, the backlog and this run's totals.
 - **Already in your library:** gotohp checks each file's hash with Google first. Photos Google already has are not sent again (only a small check request) and are recorded as backed up.
 - **Files still being written** are checked again every 2 seconds for up to 90 seconds, without holding up other uploads, then go to the retry queue. A file counts as still being written while it is empty, while its size keeps changing in its first 10 seconds, or while another program holds it open for writing during its first minute.
