@@ -126,7 +126,7 @@ Running `googleunlimited` without a command, or double-clicking it, opens a menu
   [5] Watched folders
   [6] Google accounts
   [7] Turn auto-start on
-  [8] More: re-scan, preferences, updates
+  [8] More: re-scan, preferences
   [0] Exit
 ==========================================================
 ```
@@ -139,7 +139,6 @@ Running `googleunlimited` without a command, or double-clicking it, opens a menu
 | Delete after upload | Remove local files once Google has them (`delete_from_host`; asks before turning on). |
 | Parallel uploads | How many files upload at once, 1–16 (`upload_threads`, default 3). |
 | Re-scan and upload everything again | Same as `resync`; asks first. |
-| Check for updates | Same as `update`. |
 
 The preferences are stored under `preferences` in `gotohp.config`. A running watcher picks up a change when it next starts; the menu offers to restart it.
 

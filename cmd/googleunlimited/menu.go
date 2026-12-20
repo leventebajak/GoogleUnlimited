@@ -70,7 +70,7 @@ func mainMenuLines(s menuState) []string {
 		"  [5] Watched folders",
 		"  [6] Google accounts",
 		"  " + autostart,
-		"  [8] More: re-scan, preferences, updates",
+		"  [8] More: re-scan, preferences",
 		"  [0] Exit",
 	}
 }
@@ -167,7 +167,6 @@ func moreMenuLines(p uploader.Prefs) []string {
 		fmt.Sprintf("  [3] Parallel uploads: %d", p.ParallelUploads),
 		fmt.Sprintf("      how many files upload at once (%d-%d)", uploader.MinParallel, uploader.MaxParallel),
 		"  [4] Re-scan and upload everything again",
-		"  [5] Check for updates",
 		"  [0] Back",
 	}
 }
@@ -236,8 +235,6 @@ func (c *cli) moreMenu() error {
 			if confirm("Upload every file in the watched folders again, even ones already backed up?") {
 				err = c.cmdRun(nil, true)
 			}
-		case "5":
-			err = c.cmdUpdate(nil)
 		default:
 			continue
 		}

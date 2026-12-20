@@ -67,7 +67,6 @@ func TestMoreMenuLines(t *testing.T) {
 		"remove local files once Google has them",
 		"[3] Parallel uploads: 5",
 		"[4] Re-scan and upload everything again",
-		"[5] Check for updates",
 		"[0] Back")
 }
 
