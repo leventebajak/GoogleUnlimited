@@ -81,11 +81,12 @@ func AddAccount(value string) (string, error) {
 func RemoveAccount(email string) error { return (&core.ConfigManager{}).RemoveCredentials(email) }
 
 // NewGotohp returns an uploader for account ("" = the selected one). force
-// uploads even files Google already has.
-func NewGotohp(account string, force bool) *Gotohp {
+// uploads even files Google already has; p supplies the saved preferences.
+func NewGotohp(account string, force bool, p Prefs) *Gotohp {
 	opts := core.DefaultPreferences.UploadOptions()
 	opts.Api.Account = account
 	opts.ForceUpload = force
+	opts.SetDateFromFilename = p.SetDateFromFilename
 	opts.DeleteFromHost = false // the watcher deletes, and only unchanged files
 	opts.Threads = 1
 	return &Gotohp{opts: opts, apis: map[int]*core.Api{}}

@@ -17,7 +17,6 @@ import (
 	"googleunlimited/internal/store"
 	"googleunlimited/internal/ui"
 	"googleunlimited/internal/uploader"
-	"googleunlimited/third_party/gotohp/core"
 )
 
 // parseInterspersed lets flags come before or after positional arguments.
@@ -112,8 +111,12 @@ func (c *cli) cmdRun(args []string, force bool) error {
 			return errExit(1)
 		}
 		c.con.Println(ui.Green, "  Active Account: "+acc)
-		up = uploader.NewGotohp(acc, force)
-		deleteFromHost = (&core.ConfigManager{}).GetSettings().DeleteFromHost
+		prefs := uploader.LoadPrefs()
+		up = uploader.NewGotohp(acc, force, prefs)
+		deleteFromHost = prefs.DeleteAfterUpload
+		if prefs.SetDateFromFilename {
+			c.con.Println(ui.Green, "  Dates from file names: ON")
+		}
 	}
 	// --delete turns it on for this run; delete_from_host in gotohp.config always
 	deleteFromHost = deleteFromHost || *deleteFlag
