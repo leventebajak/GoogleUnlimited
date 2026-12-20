@@ -35,9 +35,9 @@ watcher_state.json.tmp
 .watcher.lock
 .watcher.pid
 
-# Build output
+# Build output (.exe~ is the old binary Go renames when rebuilding a running one)
 /googleunlimited
-/googleunlimited.exe
+/googleunlimited.exe*
 /build/
 /dist/
 

@@ -140,11 +140,17 @@ func (c *cli) dirsMenu() error {
 			}
 			header = append(header, "  - "+d+note)
 		}
-		header = append(header, "", c.col(ui.Cyan, "Quick-Toggle Standard Folders:"))
-
-		std := app.StandardFolders()
-		var items []ui.MenuItem
-		for _, s := range std {
+		header = append(header, "")
+		items := []ui.MenuItem{
+			{Label: c.col(ui.Cyan, "Actions:")},
+			{Key: 'T', Label: "[T] Type or paste a folder path"},
+			{Key: 'R', Label: "[R] Remove a folder"},
+			{Key: 'X', Label: "[X] Reset to the default photo folders"},
+			{Key: '0', Label: "[0] Done / Back"},
+			{Label: ""}, // spacer: the quick toggles are their own group
+			{Label: c.col(ui.Cyan, "Quick-Toggle Standard Folders:")},
+		}
+		for _, s := range app.StandardFolders() {
 			if s.Path == "" {
 				continue
 			}
@@ -163,14 +169,6 @@ func (c *cli) dirsMenu() error {
 				Label: fmt.Sprintf("[%s] %-9s : %s %s", s.Key, s.Label, s.Path, state),
 			})
 		}
-		items = append(items,
-			ui.MenuItem{Label: ""}, // spacer: the actions are their own group
-			ui.MenuItem{Label: c.col(ui.Cyan, "Actions:")},
-			ui.MenuItem{Key: 'T', Label: "[T] Type or paste a folder path"},
-			ui.MenuItem{Key: 'R', Label: "[R] Remove a folder"},
-			ui.MenuItem{Key: 'X', Label: "[X] Reset to the default photo folders"},
-			ui.MenuItem{Key: '0', Label: "[0] Done / Back"},
-		)
 
 		choice := strings.ToUpper(c.pickCustom(header, items, "back"))
 		switch choice {
@@ -193,7 +191,7 @@ func (c *cli) dirsMenu() error {
 			c.con.Println(ui.Green, "[OK] Reset to the default photo folders.")
 			pause(1)
 		default:
-			for _, s := range std {
+			for _, s := range app.StandardFolders() {
 				if s.Key != choice || s.Path == "" {
 					continue
 				}
