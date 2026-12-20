@@ -129,7 +129,7 @@ func headerLines(plain []string, hint string) []string {
 	return append(out, string(ui.Gray)+"  "+hint+string(ui.Reset))
 }
 
-const navHint = "Up/Down move   Enter select   Esc %s   (number keys work too)"
+const navHint = "Up/Down move   Enter select   Esc %s"
 
 // pick returns the chosen item's shortcut key. On an interactive terminal it uses
 // the arrow-key menu (Esc returns "0", i.e. exit or back); otherwise it prints
@@ -143,6 +143,42 @@ func (c *cli) pick(plainLines, header []string, items []ui.MenuItem) string {
 		return "0"
 	}
 	c.printMenu(plainLines)
+	return prompt("Select an option: ")
+}
+
+// col wraps s in colour on an interactive terminal and returns it unchanged
+// otherwise, so a header built once suits both the arrow menu and the plain
+// fallback. An empty colour returns s unchanged.
+func (c *cli) col(color ui.Color, s string) string {
+	if color == "" || !c.con.IsTerminal() {
+		return s
+	}
+	return string(color) + s + string(ui.Reset)
+}
+
+// pickCustom shows a menu whose header lines are already coloured (via col). It
+// returns the chosen item's shortcut; interactively it uses the arrow menu (Esc
+// returns "0") and appends a key hint, otherwise it prints the header and items
+// and reads a typed choice.
+func (c *cli) pickCustom(header []string, items []ui.MenuItem, escLabel string) string {
+	if isTerminal() && c.con.IsTerminal() {
+		clearScreen()
+		h := append(append([]string{}, header...), c.col(ui.Gray, "  "+fmt.Sprintf(navHint, escLabel)))
+		if r, ok := c.con.Select(h, items, os.Stdin); ok {
+			return string(r)
+		}
+		return "0"
+	}
+	clearScreen()
+	for _, l := range header {
+		c.con.Println("", l)
+	}
+	for _, it := range items {
+		c.con.Println("", "  "+it.Label)
+		if it.Desc != "" {
+			c.con.Println(ui.Gray, "  "+it.Desc)
+		}
+	}
 	return prompt("Select an option: ")
 }
 

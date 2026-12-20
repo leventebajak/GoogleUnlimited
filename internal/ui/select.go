@@ -4,6 +4,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"unicode"
 
 	"golang.org/x/term"
 )
@@ -69,6 +70,10 @@ func (c *Console) Select(header []string, items []MenuItem, in io.Reader) (rune,
 		case KeyEsc:
 			return 0, false
 		case KeyRune:
+			// a defined shortcut wins; otherwise j/k move and q leaves
+			if it, ok := matchShortcut(items, k.Rune); ok {
+				return it, true
+			}
 			switch k.Rune {
 			case 'k', 'K':
 				sel = (sel - 1 + len(items)) % len(items)
@@ -76,15 +81,19 @@ func (c *Console) Select(header []string, items []MenuItem, in io.Reader) (rune,
 				sel = (sel + 1) % len(items)
 			case 'q', 'Q':
 				return 0, false
-			default:
-				for _, it := range items {
-					if it.Key == k.Rune {
-						return it.Key, true
-					}
-				}
 			}
 		}
 	}
+}
+
+// matchShortcut returns the item whose Key equals r (ignoring case) and true.
+func matchShortcut(items []MenuItem, r rune) (rune, bool) {
+	for _, it := range items {
+		if unicode.ToLower(it.Key) == unicode.ToLower(r) {
+			return it.Key, true
+		}
+	}
+	return 0, false
 }
 
 // drawMenu paints the menu in place: it moves the cursor up over the prev lines,

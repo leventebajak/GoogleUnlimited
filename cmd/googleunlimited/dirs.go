@@ -118,30 +118,32 @@ func prompt(q string) string {
 
 func (c *cli) dirsMenu() error {
 	for {
-		clearScreen()
 		dirs, custom := app.Configured(c.paths)
 		mode := "[Defaults]"
 		if custom {
 			mode = "[Customized]"
 		}
-		c.con.Println(ui.Cyan, rule)
-		c.con.Println(ui.Green, "  *  Google Photos Backup Folders Manager")
-		c.con.Println(ui.Gray, "  Config: "+c.paths.WatchDirs+" "+mode)
-		c.con.Println(ui.Cyan, rule)
-		c.con.Println(ui.Yellow, "Active Backup Folders:")
+		header := []string{
+			c.col(ui.Cyan, rule),
+			c.col(ui.Green, "  *  Google Photos Backup Folders Manager"),
+			c.col(ui.Gray, "  Config: "+c.paths.WatchDirs+" "+mode),
+			c.col(ui.Cyan, rule),
+			c.col(ui.Yellow, "Active Backup Folders:"),
+		}
 		if len(dirs) == 0 {
-			c.con.Println(ui.Red, "  (No folders configured! Choose an option below to add folders.)")
+			header = append(header, c.col(ui.Red, "  (No folders configured! Choose an option below to add folders.)"))
 		}
 		for i, d := range dirs {
 			note := ""
 			if fi, err := os.Stat(d); err != nil || !fi.IsDir() {
 				note = " (folder not found)"
 			}
-			c.con.Println("", fmt.Sprintf("  [%d] %s%s", i+1, d, note))
+			header = append(header, fmt.Sprintf("  [%d] %s%s", i+1, d, note))
 		}
-		c.con.Println("", "")
-		c.con.Println(ui.Cyan, "Quick-Toggle Standard Folders:")
+		header = append(header, "", c.col(ui.Cyan, "Quick-Toggle Standard Folders:"))
+
 		std := app.StandardFolders()
+		var items []ui.MenuItem
 		for _, s := range std {
 			if s.Path == "" {
 				continue
@@ -153,20 +155,22 @@ func (c *cli) dirsMenu() error {
 				}
 			}
 			state := "[OFF - Press " + s.Key + " to Add]"
-			col := ui.Gray
 			if on {
-				state, col = "[ON  - Press "+s.Key+" to Remove]", ui.Green
+				state = "[ON  - Press " + s.Key + " to Remove]"
 			}
-			c.con.Println(col, fmt.Sprintf("  [%s] %-9s : %s %s", s.Key, s.Label, s.Path, state))
+			items = append(items, ui.MenuItem{
+				Key:   rune(s.Key[0]),
+				Label: fmt.Sprintf("[%s] %-9s : %s %s", s.Key, s.Label, s.Path, state),
+			})
 		}
-		c.con.Println("", "")
-		c.con.Println(ui.Cyan, "Actions:")
-		c.con.Println("", "  [T] Type or paste a folder path")
-		c.con.Println("", "  [R] Remove a folder by number")
-		c.con.Println("", "  [X] Reset to the default photo folders")
-		c.con.Println(ui.Green, "  [0] Done / Back")
-		c.con.Println(ui.Cyan, rule)
-		choice := strings.ToUpper(prompt("Select an option: "))
+		items = append(items,
+			ui.MenuItem{Key: 'T', Label: "[T] Type or paste a folder path"},
+			ui.MenuItem{Key: 'R', Label: "[R] Remove a folder by number"},
+			ui.MenuItem{Key: 'X', Label: "[X] Reset to the default photo folders"},
+			ui.MenuItem{Key: '0', Label: "[0] Done / Back"},
+		)
+
+		choice := strings.ToUpper(c.pickCustom(header, items, "back"))
 		switch choice {
 		case "0", "":
 			if choice == "0" {
