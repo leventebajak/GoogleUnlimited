@@ -31,3 +31,15 @@ $RECYCLE.BIN/
 .installed_commit
 watcher_state.json
 watcher_state.json.tmp
+
+.watcher.lock
+.watcher.pid
+
+# Build output
+/googleunlimited
+/googleunlimited.exe
+/build/
+/dist/
+
+# Test fixture: a gphotos.db written by the former PowerShell watcher (no personal data)
+!internal/store/testdata/*.db

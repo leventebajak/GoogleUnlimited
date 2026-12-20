@@ -1,11 +1,7 @@
 # GoogleUnlimited
 
 > Automated, cross-platform media synchronization utility for Google Photos.  
-> Runs as a lightweight native background watcher on Windows, macOS, and Linux to automatically sync photos and videos using Google Pixel device emulation powered by [`xob0t/gotohp`](https://github.com/xob0t/gotohp) — without virtual machines, Android emulators, Windows Subsystem for Android (WSA), or WSL.
-
-<p align="center">
-  <img src="reddit_showcase.jpg" alt="GoogleUnlimited Showcase" width="100%" />
-</p>
+> One small program for Windows, macOS and Linux that watches your folders and backs up photos and videos to Google Photos using Google Pixel device emulation powered by [`xob0t/gotohp`](https://github.com/xob0t/gotohp), without virtual machines, Android emulators, Windows Subsystem for Android (WSA), or WSL.
 
 ---
 
@@ -13,27 +9,16 @@
 
 - [Overview](#overview)
 - [Features](#features)
-- [Requirements](#requirements)
-- [Quick Start](#quick-start)
-  - [Windows](#windows-quick-start)
-  - [macOS](#macos-quick-start)
-  - [Linux](#linux-quick-start)
-- [Authentication and Account Setup](#authentication-and-account-setup)
-- [Commands Reference](#commands-reference)
-- [Folder Monitoring & Supported Media](#folder-monitoring--supported-media)
-  - [Monitored Folders](#monitored-folders)
-  - [Custom Watch Folders (`watch_dirs.txt`)](#custom-watch-folders-watch_dirstxt)
-  - [Supported Media Formats](#supported-media-formats-39-formats)
-  - [File Readiness & Lock Detection](#file-readiness--lock-detection)
-- [Background Operation](#background-operation)
-  - [Windows (Native Silent & Startup Shortcut)](#windows-background-operation)
-  - [macOS (launchd LaunchAgent)](#macos-background-operation)
-  - [Linux (systemd User Service)](#linux-background-operation)
-  - [Single-Instance Protection](#single-instance-protection)
+- [Install](#install)
+- [Sign in to Google Photos](#sign-in-to-google-photos)
+- [Commands](#commands)
+- [Folders and Supported Media](#folders-and-supported-media)
+- [How Uploads Work](#how-uploads-work)
+- [Running in the Background](#running-in-the-background)
+- [Upgrading from the Script Version](#upgrading-from-the-script-version)
 - [Data Storage, Privacy, and Security](#data-storage-privacy-and-security)
 - [Troubleshooting](#troubleshooting)
-  - [Video Streaming, Seeking, & Android TV Playback](#7-video-streaming-seeking-and-android-tv-playback)
-  - [Antivirus False Positives & Browser Download Blocks](#8-antivirus-warnings--false-positives-virus-detected--browser-block)
+- [Building from Source](#building-from-source)
 - [Limitations and Disclaimer](#limitations-and-disclaimer)
 - [Credits and License](#credits-and-license)
 
@@ -41,457 +26,269 @@
 
 ## Overview
 
-**GoogleUnlimited** monitors local folders on your computer and automatically synchronizes eligible photos and videos to your Google Photos library. It pairs native operating system event watchers (PowerShell on Windows, `fswatch` on macOS, and `inotify-tools` on Linux) with an embedded SQLite database (`gphotos.db`) and the standalone [`gotohp`](https://github.com/xob0t/gotohp) CLI binary.
+**GoogleUnlimited** watches folders on your computer and uploads new photos and videos to your Google Photos library. It is one program, `googleunlimited` (`googleunlimited.exe` on Windows), that works the same way on every system and needs nothing else installed: no PowerShell modules, `sqlite3`, `inotify-tools`, `fswatch`, `curl` or separate upload tool.
 
-The upload engine communicates directly with Google's mobile upload endpoints using Google Pixel device emulation. Because the requests present as a Pixel device, media backed up through this mechanism is processed according to Google Photos Pixel backup rules.
+The upload code of [`gotohp`](https://github.com/xob0t/gotohp) (MIT licensed) is built in, unchanged. It talks to Google's mobile upload endpoints as a Google Pixel device, so media backed up this way is processed according to Google Photos' Pixel backup rules. GoogleUnlimited adds no further device or network fingerprint changes of its own.
 
 ---
 
 ## Features
 
-- **Real-Time Filesystem Monitoring**:
-  - **Windows**: Uses .NET `FileSystemWatcher` with an expanded 64 KB event buffer and a 1.5-second debounce window to prevent redundant uploads on burst writes.
-  - **macOS**: Uses `fswatch` for continuous low-latency filesystem event streaming.
-  - **Linux**: Uses `inotifywait` (`inotify-tools`) listening to `close_write`, `moved_to`, and `create` kernel events.
-- **Initial Sync & Periodic Safety Sweeps**:
-  - Traverses all monitored directories at startup (Phase 1) to upload any existing unrecorded media.
-  - Runs periodic background safety sweeps (every 30 seconds on Windows, every 15 minutes on macOS/Linux) to detect offline camera imports or files added while the watcher was paused.
-- **Cross-Platform Content-Hash Deduplication**:
-  - Tracks all uploaded files in a local SQLite database (`gphotos.db`) using WAL mode.
-  - Lookups use both file paths and a combined `filename|filesize` key paired with a SHA-256 `content_hash`. This prevents duplicate re-uploads on dual-boot machines or shared external drives where paths differ between operating systems.
-- **Active Download & Lock Detection**:
-  - Verifies file size stability across multiple sampling checks and tests for exclusive write access before uploading. This prevents uploading partial files during active web downloads, screen recordings (OBS, Xbox Game Bar), or video rendering exports.
-- **Automatic Retry Queue**:
-  - Upload failures are stored in a persistent `retry_queue` table and automatically retried every 30 seconds for up to 3 attempts before logging a permanent failure.
-- **Optional Source Cleanup**:
-  - When `preferences.delete_from_host: true` is set in `gotohp.config`, the watcher removes an unchanged local file only after the upload reports success. Failed uploads and files modified during upload are retained.
-- **Background Startup Automation**:
-  - **Windows**: Native invisible background execution via PowerShell hidden window style (`GoogleUnlimited.bat silent`) and Windows Startup shortcut automation (`GoogleUnlimited.lnk`). Zero reliance on legacy script hosts.
-  - **macOS**: Native user `launchd` LaunchAgent service management.
-  - **Linux**: Native `systemd` user service with lingering session support (`loginctl enable-linger`).
-- **Single-Instance Protection**:
-  - On Windows, a named system mutex (`Local\GoogleUnlimited_Watcher_<path>`) prevents multiple concurrent watcher instances from running against the same installation directory.
-  - On Unix, dedicated PID tracking (`.watcher.pid`) and process inspection prevent conflicting background processes.
-- **Security & Privacy Hardening**:
-  - Credentials (`gotohp.config`) and database files are restricted to owner-only permissions (`chmod 600` on Unix).
-  - OAuth tokens can be entered interactively with hidden console echo, preventing exposure in shell history or process tables.
-  - Official release binaries are checked against trusted SHA-256 checksums during setup.
-  - Direct connection to Google endpoints (`photoslibrary.googleapis.com`); zero telemetry and no intermediate servers.
+- **Live folder watching** on every OS: one recursive watch per folder on Windows, inotify on Linux, and on macOS a check of folder timestamps every 3 seconds that re-lists only the folders that changed. Folders added or moved into a watched folder are picked up with everything inside.
+- **Fast startup scan** on several threads; uploads start while it is still running. Files whose path, size and timestamp match the upload history are not even read, so after the first run a startup scan only reads folder listings.
+- **Safety sweep** every 15 minutes, and sooner if the folder watcher reports it missed events, to catch camera imports and files added while the watcher was stopped.
+- **Parallel uploads** (3 by default, up to 16), each worker reusing one signed-in connection.
+- **Deduplication** in a local SQLite database (`gphotos.db`): by path, and by name + size + SHA-256 so a dual-boot machine or a shared external drive does not upload the same file twice. Photos Google already has are recognised and only recorded.
+- **Waits for files that are still being written** (browser downloads, screen recordings, video exports) without holding up other uploads.
+- **Retry queue**: failed uploads are retried every 30 seconds, up to 3 attempts; after that, or if Google refuses the file, it is listed in `status` and skipped until the file changes.
+- **Live progress panel** with each running upload, its speed and the time left; `status` shows the same while the watcher runs in the background.
+- **Optional album**: `--album NAME` also adds every upload to one album.
+- **Optional deletion** of local files after a verified upload (`--delete`).
+- **Start on login** via the Windows Startup folder, a systemd user service or a launchd agent.
+- **Safe self-update** from GitHub releases, checked against the release's SHA-256 checksums.
+- **Owner-only permissions** on credentials, database and state files; tokens are entered with hidden input and removed from any logged error text.
 
 ---
 
-## Requirements
+## Install
 
-### Platform Requirements
+1. Download the archive for your system from the project's **Releases** page, together with `SHA256SUMS`:
 
-| Platform | OS Version / Arch | Runtime & Shell | Required Dependencies | Dependency Installation |
-| :--- | :--- | :--- | :--- | :--- |
-| **Windows** | Windows 10 / 11 (64-bit) | PowerShell 5.1 or PowerShell 7+ (`pwsh`) | `PSSQLite` module | Bundled in `Modules/PSSQLite/`; auto-installs via PowerShell Gallery if missing |
-| **macOS** | macOS 11 (Big Sur)+<br>Apple Silicon (M1–M4) & Intel x64 | Bash | `fswatch`, `sqlite3`, `curl` | Auto-installed via Homebrew during `./google-unlimited.sh setup` |
-| **Linux** | Modern Linux distributions<br>x86_64 or aarch64/arm64 | Bash | `inotify-tools`, `sqlite3`, `curl` | Auto-installed via `apt`, `dnf`, `pacman`, or `zypper` during `./google-unlimited.sh setup` |
+   | System | Archive |
+   | :--- | :--- |
+   | Windows 10/11 (64-bit) | `googleunlimited_windows_amd64.zip` |
+   | Linux x86_64 | `googleunlimited_linux_amd64.tar.gz` |
+   | Linux ARM64 (Raspberry Pi 4/5, ...) | `googleunlimited_linux_arm64.tar.gz` |
+   | macOS Apple Silicon | `googleunlimited_darwin_arm64.tar.gz` |
+   | macOS Intel | `googleunlimited_darwin_amd64.tar.gz` |
 
-### Binaries Included in Repository
-
-- `gotohp-cli-x64.exe`: 64-bit Windows command-line upload engine (gotohp v0.11.0).
-- `gotohp-x64.exe`: Windows desktop GUI helper for Google OAuth sign-in.
-- `gotohp-cli_amd64`: Native Linux x86_64 binary.
-- *macOS Universal and Linux ARM64 binaries are downloaded automatically from official releases and verified with SHA-256 during `./google-unlimited.sh setup`.*
+2. Check the download:
+   ```bash
+   sha256sum -c SHA256SUMS --ignore-missing        # Linux
+   shasum -a 256 -c SHA256SUMS --ignore-missing    # macOS
+   ```
+   ```powershell
+   Get-FileHash googleunlimited_windows_amd64.zip -Algorithm SHA256   # compare with SHA256SUMS
+   ```
+3. Unpack it into a folder of its own. That folder holds your settings, accounts and upload history, so keep it.
+   - **macOS:** the binary is not signed; allow it once with `xattr -d com.apple.quarantine googleunlimited`.
+   - **Windows:** SmartScreen may warn about an unknown publisher; choose **More info → Run anyway**.
+4. [Sign in](#sign-in-to-google-photos) once, then start it:
+   - Double-click it (Windows) or run `./googleunlimited` for the menu.
+   - `googleunlimited run` watches in the current window; `googleunlimited start` runs in the background.
+   - `googleunlimited enable` starts it whenever you log in.
 
 ---
 
-## Quick Start
+## Sign in to Google Photos
 
-### Windows Quick Start
+GoogleUnlimited signs in through Google's Embedded Setup page, the one an Android phone uses, with a cookie you copy from your browser.
 
-1. **Clone the repository**:
-   ```cmd
-   git clone https://github.com/shishir0x/GoogleUnlimited.git
-   cd GoogleUnlimited
-   ```
-2. **Sign in to Google Photos**:
-   - Double-click **`gotohp-x64.exe`**.
-   - Click **Add Google account** &rarr; **Open Google sign-in** &rarr; sign in &rarr; click **I agree**.
-   - Press **F12** in your browser &rarr; **Application** tab (or **Storage** in Firefox) &rarr; **Cookies** (`https://accounts.google.com`) &rarr; copy the **`oauth_token`** value.
-   - Paste the token into `gotohp` and click **Connect account**, then close the window.
-3. **Start syncing**:
-   - Double-click **`GoogleUnlimited.bat`** and select **`[1] Start Live Watcher`**, or run:
-     ```cmd
-     GoogleUnlimited.bat watch
-     ```
-
----
-
-### macOS Quick Start
-
-1. **Clone the repository**:
+1. Open [https://accounts.google.com/embedded/setup/v2/android](https://accounts.google.com/embedded/setup/v2/android) and sign in.
+2. Click **I agree**. The page keeps loading forever: **this is normal**, the sign-in cookie has already been issued.
+3. Open the browser's developer tools (**F12**, or **Option + Command + I** on a Mac) and find the cookie named **`oauth_token`**:
+   - **Chrome, Edge, Brave, Opera:** **Application** → **Storage** → **Cookies** → `https://accounts.google.com`
+   - **Firefox:** **Storage** → **Cookies** → `https://accounts.google.com`
+   - **Safari:** **Storage** → **Cookies** → `accounts.google.com`
+4. Copy its whole value and run:
    ```bash
-   git clone https://github.com/shishir0x/GoogleUnlimited.git
-   cd GoogleUnlimited
+   googleunlimited creds add
    ```
-2. **Run the setup script**:
-   ```bash
-   chmod +x google-unlimited.sh
-   ./google-unlimited.sh setup
-   ```
-   *(Installs `fswatch`, `sqlite3`, downloads the universal binary, and verifies SHA-256 integrity).*
-3. **Sign in to Google Photos**:
-   - Open [https://accounts.google.com/embedded/setup/v2/android](https://accounts.google.com/embedded/setup/v2/android) in your browser.
-   - Sign in and click **I agree** *(it is normal for the page to remain loading)*.
-   - Press **Option + Command + I** &rarr; **Application** tab &rarr; **Cookies** &rarr; copy the **`oauth_token`** cookie value.
-   - Run:
-     ```bash
-     ./google-unlimited.sh creds add
-     ```
-     Paste your token when prompted (input is hidden for security).
-4. **Start syncing**:
-   ```bash
-   ./google-unlimited.sh watch
-   ```
+   Paste the token at the hidden prompt. To read it from standard input instead: `echo "<oauth_token>" | googleunlimited creds add -`
 
----
+### Several accounts
 
-### Linux Quick Start
-
-1. **Clone the repository**:
-   ```bash
-   git clone https://github.com/shishir0x/GoogleUnlimited.git
-   cd GoogleUnlimited
-   ```
-2. **Run the setup script**:
-   ```bash
-   chmod +x google-unlimited.sh
-   ./google-unlimited.sh setup
-   ```
-   *(Installs `inotify-tools`, `sqlite3`, and `curl` using your system package manager).*
-3. **Sign in to Google Photos**:
-   - Open [https://accounts.google.com/embedded/setup/v2/android](https://accounts.google.com/embedded/setup/v2/android) in your browser.
-   - Sign in and click **I agree** *(page buffering indefinitely is expected)*.
-   - Press **F12** &rarr; **Application** or **Storage** tab &rarr; **Cookies** &rarr; copy the **`oauth_token`** value.
-   - Run:
-     ```bash
-     ./google-unlimited.sh creds add
-     ```
-     Paste the token into the hidden prompt. Alternatively, pipe the token:
-     ```bash
-     echo "<oauth_token>" | ./google-unlimited.sh creds add -
-     ```
-4. **Start syncing**:
-   ```bash
-   ./google-unlimited.sh watch
-   ```
-
----
-
-## Authentication and Account Setup
-
-GoogleUnlimited uses Google's Embedded Setup workflow to authenticate as an Android Google Photos client. This enables the mobile upload endpoint required for Google Pixel emulation.
-
-### Why does the setup page buffer indefinitely?
-When you log in through `https://accounts.google.com/embedded/setup/v2/android` and click **I agree**, Google expects a physical Android device to acknowledge the connection. In a web browser, the page will buffer or spin indefinitely. **This is completely normal and expected.** The authentication cookie has already been issued.
-
-### Retrieving the `oauth_token`
-1. Open Developer Tools (**F12**, or right-click &rarr; **Inspect**).
-2. Open the cookie storage inspector:
-   - **Chrome, Edge, Brave, Opera**: **Application** tab &rarr; **Storage** &rarr; **Cookies** &rarr; `https://accounts.google.com`.
-   - **Firefox**: **Storage** tab &rarr; **Cookies** &rarr; `https://accounts.google.com`.
-   - **Safari**: **Storage** tab &rarr; **Cookies** &rarr; `accounts.google.com`.
-3. Locate the cookie named **`oauth_token`** and copy its entire string value.
-
-### Credential Storage & Security
-- Credentials are saved locally to `gotohp.config` in the root repository directory.
-- `gotohp.config` is excluded by `.gitignore` and must **never** be committed to version control.
-- On macOS and Linux, the script automatically applies `chmod 600` so only your user account can read or write the file.
-- When entering tokens via `./google-unlimited.sh creds add`, terminal echo is disabled to prevent the token from appearing in terminal history, process listings (`ps`), or shoulder surfing.
-
-### Managing Multiple Accounts
 ```bash
-# List all configured accounts (the active account is marked with an asterisk *)
-./google-unlimited.sh creds list
-
-# Switch the active upload account
-./google-unlimited.sh creds set user@gmail.com
-
-# Remove a configured account
-./google-unlimited.sh creds remove user@gmail.com
+googleunlimited creds list                    # the active account is marked with *
+googleunlimited creds set user@gmail.com      # switch the account uploads go to
+googleunlimited creds remove user@gmail.com
 ```
-*On Windows, you can also manage accounts via `GoogleUnlimited.bat account` or by selecting option `[9]` from the menu.*
+`run --account EMAIL` uses (and selects) another account for one run. Running `creds` with no arguments in a terminal opens an account menu.
 
 ---
 
-## Commands Reference
+## Commands
 
-### Windows (`GoogleUnlimited.bat` / PowerShell)
-
-Running `GoogleUnlimited.bat` without arguments opens the interactive management menu:
+Running `googleunlimited` without a command, or double-clicking it, opens a menu. The header shows the current state, and the first and seventh choices switch with it (Start/Stop, auto-start on/off):
 
 ```text
 ==========================================================
-  *  Google Unlimited Photos Auto-Sync (Windows)
+  Google Unlimited  v1.0.0
+  Watcher     stopped
+  Account     name@gmail.com
+  Folders     3 watched
+  Auto-start  off
 ==========================================================
-  [1] Start Live Watcher (Interactive progress)
-  [2] Start Background Watcher (Silent, zero window)
-  [3] Check Backup Status
-  [4] View Activity Logs
-  [5] Enable Auto-Start on Windows Boot
-  [6] Disable Auto-Start on Windows Boot
-  [7] Stop Background Watcher
-  [8] Manage Watched Folders (Add/List custom folders)
-  [9] Manage Google Accounts (List/Switch account)
-  [10] Force Re-scan & Sync All Media
-  [11] Check / Update Application (Keep configs safe)
+  [1] Start in the background
+  [2] Run in this window
+  [3] Backup status
+  [4] Activity log
+  [5] Watched folders
+  [6] Google accounts
+  [7] Turn auto-start on
+  [8] More: re-scan, preferences, updates
   [0] Exit
 ==========================================================
 ```
 
-You can also run commands directly from the command prompt or terminal:
+**More** holds the saved preferences and the rare actions:
 
-| Batch Command | Underlying PowerShell Flag | Menu Option | Description |
-| :--- | :--- | :---: | :--- |
-| `GoogleUnlimited.bat watch [dirs...]` | `.\WatchAndUpload.ps1 [dirs...]` | `[1]` | Start the live foreground watcher with dynamic progress bars and ETAs. |
-| `GoogleUnlimited.bat silent` | `powershell.exe -WindowStyle Hidden -File .\WatchAndUpload.ps1` | `[2]` | Start the background watcher silently (zero console window). |
-| `GoogleUnlimited.bat status` | `.\WatchAndUpload.ps1 -StatusOnly` | `[3]` | View total uploads, pending retries, service state, and last 10 uploads. |
-| `GoogleUnlimited.bat logs` | `.\WatchAndUpload.ps1 -ShowLogs` | `[4]` | Display the last 30 sync activity entries from the database. |
-| `GoogleUnlimited.bat enable` | `.\WatchAndUpload.ps1 -EnableStartup` | `[5]` | Create a shortcut in the Windows Startup folder to run on boot. |
-| `GoogleUnlimited.bat disable` | `.\WatchAndUpload.ps1 -DisableStartup` | `[6]` | Remove the shortcut from the Windows Startup folder. |
-| `GoogleUnlimited.bat stop` | `.\WatchAndUpload.ps1 -StopWatcher` | `[7]` | Terminate any active background watcher processes. |
-| `GoogleUnlimited.bat dirs` | `.\WatchAndUpload.ps1 -ManageDirs` | `[8]` | Open the interactive folder manager or Windows folder browser dialog. |
-| `GoogleUnlimited.bat account` | `gotohp-cli creds` | `[9]` | List configured accounts, switch the active account, or open the GUI. |
-| `GoogleUnlimited.bat resync` | `.\WatchAndUpload.ps1 -ForceResync` | `[10]` | Perform a full scan and force re-sync of all media across watched directories. |
-| `GoogleUnlimited.bat update` | `.\WatchAndUpload.ps1 -UpdateApp` | `[11]` | Check and apply application updates safely while preserving configs & database. |
+| Choice | What it does |
+| :--- | :--- |
+| Set date from file name | Use the date in names like `IMG_20240131_...` instead of the file's modified time (`set_date_from_filename`). |
+| Delete after upload | Remove local files once Google has them (`delete_from_host`; asks before turning on). |
+| Parallel uploads | How many files upload at once, 1–16 (`upload_threads`, default 3). |
+| Re-scan and upload everything again | Same as `resync`; asks first. |
+| Check for updates | Same as `update`. |
 
-**Performance options (Windows):** the startup scan and the 15-minute safety sweep walk the watched folders on several threads (`-ScanThreads N`, default: CPU cores, 2 to 8), and up to `-ParallelUploads N` files (default 3, max 8) upload at the same time. Uploads begin while the scan is still running. Files whose size and modification time match the upload history are not re-hashed, so after the first run a startup scan only reads folder listings.
+The preferences are stored under `preferences` in `gotohp.config`. A running watcher picks up a change when it next starts; the menu offers to restart it.
 
-**Upload behaviour (Windows):**
-- Progress is real: it is read from how much of each file gotohp has read, which follows the bytes actually sent. In a console window, a live panel shows the overall backlog (files, size, time left) and one bar per running upload; photos Google already has are reported as "already in your library".
-- While the watcher runs (also hidden/background), it updates `watcher_state.json` every 2 seconds. `status` uses it to show what is happening right now: scanning progress, the files being uploaded with their progress and speed, the backlog with time left, and this run's totals.
-- When many files are waiting (for example on a first run), small files are sent in batches of up to 20 per gotohp process, so start-up and sign-in happen once per batch. Files over 50 MB always go alone.
-- Photos already in your Google Photos library are recognised by gotohp from their hash and are not uploaded again; only a small check request (about 5 KB) is sent, and the file is recorded as backed up.
-- A file that is still being written no longer holds up other uploads; it is checked again every 2 seconds (up to 90 s) and then goes to the retry queue.
-- A file that fails 3 times, or that gotohp refuses, is listed under "Failed (not retried)" in `status` and is skipped until the file changes.
-- `update` only fast-forwards a git checkout and stops if you have local edits (it never stashes or rebases). Without git it installs one exact commit, checks every downloaded script before replacing anything, and asks for confirmation in an interactive window.
+| Command | What it does |
+| :--- | :--- |
+| `run [dirs...]` | Watch in this window, with the live progress panel. Stop with Ctrl+C. |
+| `start [options]` | Run the watcher in the background, without a window. Takes the same options as `run`. |
+| `stop` | Stop the background watcher; uploads in progress end with it. |
+| `status` | Totals, what the watcher is doing right now (scan progress, each upload with speed, time left), failed files and the retry queue. Warns if the watcher has not updated its state for 30 seconds. |
+| `logs [-n N]` | The last N activity log entries (default 30). |
+| `dirs` | Folder manager; or `dirs list`, `dirs add DIR`, `dirs remove DIR\|N`, `dirs reset`. |
+| `creds` | Accounts; or `creds list`, `creds add [-]`, `creds set EMAIL`, `creds remove EMAIL`. |
+| `resync [dirs...]` | Upload everything again, even files already recorded (Google still skips photos it already has). |
+| `enable` / `disable` | Start on login on or off (see [Running in the Background](#running-in-the-background)). |
+| `update [--check] [--yes]` | Install the latest release from GitHub after checking its SHA-256; a running watcher is stopped and restarted. Settings and history are kept. |
+| `version`, `help` | |
+
+Options of `run` and `start`:
+
+| Option | Meaning |
+| :--- | :--- |
+| `--jobs N`, `-j N` | Parallel uploads, 1–16 (default: the saved **Parallel uploads** setting, 3 unless changed). |
+| `--album NAME`, `-a NAME` | Also add every upload to this album. It is created once and reused on later runs. |
+| `--account EMAIL` | Upload to this account (and make it the active one). |
+| `--delete`, `-d` | Delete each file from this computer after its upload is verified (see below). |
+| `--force-resync` | Upload every file again, even if recorded. |
+| `--scan-threads N` | Folder scanning threads (default: CPU cores, 2–8). |
+
+`--home DIR` before the command uses another install folder.
+
+**Deleting files after upload** (`--delete`, or **More > Delete after upload** / `delete_from_host: true` under `preferences` in `gotohp.config` to make it permanent, including for the start-on-login watcher): each file is deleted from this computer once Google has it (uploaded, or already in your library) and it is recorded in `gphotos.db`. A file that changed while it was uploading is kept and uploaded again, and failed uploads are never deleted. Deleted files do **not** go to the Recycle Bin or Trash.
 
 ---
 
-### macOS & Linux (`google-unlimited.sh`)
+## Folders and Supported Media
 
-Running `./google-unlimited.sh` without arguments in an interactive terminal opens the Unix manager menu:
+### Default folders
+
+Without a `watch_dirs.txt`, GoogleUnlimited watches whichever of these exist:
+
+- **Windows:** your Pictures and Downloads folders, `OneDrive\Pictures`, `OneDrive\Pictures\Camera Roll`, `Pictures\iCloud Photos\Photos`, `Google Drive\Google Photos` and `Google Photos` in your user folder.
+- **macOS & Linux:** `~/Pictures`, `~/Downloads`, `~/Google Photos`, `~/OneDrive/Pictures`, `~/Pictures/iCloud Photos/Photos`. If none exists, `~/Pictures` is created and watched.
+
+### Your own folders (`watch_dirs.txt`)
+
+Once `watch_dirs.txt` exists in the install folder, **only** the folders in it are watched (plus any given on the command line). Edit it with `googleunlimited dirs` (a menu with quick toggles for Pictures, Downloads, OneDrive, Videos, Desktop, Documents and Music), with `dirs add` / `dirs remove`, or by hand: one folder per line, `#` starts a comment.
 
 ```text
-==========================================================
-  *  GoogleUnlimited - Unix Manager (Linux/Darwin)
-==========================================================
-  [1] Start Live Watcher (Foreground)
-  [2] Check Backup Status
-  [3] View Activity Logs
-  [4] Run Setup & Dependency Installer
-  [5] Enable Auto-Start on Boot (launchd / systemd)
-  [6] Disable Auto-Start on Boot
-  [7] Stop Background Watcher
-  [8] Verify Binary Integrity
-  [9] Check / Update Application (Keep configs safe)
-  [0] Exit
-==========================================================
+# Standard media folders
+%USERPROFILE%\Pictures
+D:\Camera_Imports
+
+# macOS / Linux
+$HOME/Google Photos
+${HOME}/Media
+~/Pictures
+/Volumes/ExternalSSD/Photos
 ```
 
-You can execute any command directly from the shell:
+`%VAR%`, `$VAR`, `${VAR}` and a leading `~` work on every OS; unknown variables are left as written and nothing is ever executed. Folders can also be given once: `googleunlimited run "D:\Photos" "E:\Videos"`. `dirs reset` goes back to the default folders.
 
-| Shell Command | Menu Option | Description |
-| :--- | :---: | :--- |
-| `./google-unlimited.sh watch [dirs...]` | `[1]` | Start the live sync watcher in the foreground. |
-| `./google-unlimited.sh status` | `[2]` | Display upload statistics, retry queue count, and recent sync records. |
-| `./google-unlimited.sh logs` | `[3]` | View the last 30 sync activity log records with color-coded severity. |
-| `./google-unlimited.sh setup` | `[4]` | Install platform dependencies, download missing binaries, and set file permissions. |
-| `./google-unlimited.sh enable` | `[5]` | Enable auto-start on login (`launchd` on macOS, `systemd` user service on Linux). |
-| `./google-unlimited.sh disable` | `[6]` | Disable and remove the auto-start background service. |
-| `./google-unlimited.sh stop` | `[7]` | Stop all active background watcher instances and filesystem listeners. |
-| `./google-unlimited.sh verify` | `[8]` | Verify the cryptographic SHA-256 integrity of the `gotohp-cli` binary. |
-| `./google-unlimited.sh update` | `[9]` | Check and apply application updates safely while preserving configs & database. |
-| `./google-unlimited.sh creds [subcommand]` | — | Manage accounts: `creds add`, `creds list`, `creds set <email>`, `creds remove <email>`. |
-| `./google-unlimited.sh menu` | — | Explicitly open the interactive terminal menu. |
-| `./google-unlimited.sh help` | — | Display command-line usage information. |
+Links and junctions inside watched folders are not followed; OneDrive and iCloud placeholders are allowed.
 
-#### Fast startup scan & parallel uploads
+### Supported formats (39)
 
-- **Timestamp skip:** each upload records the file's last-modified time in `gphotos.db` (`uploads.last_write_ticks`, the same UTC-ticks format Windows uses, so dual-boot sharing keeps working). On startup and on the 15-minute safety sweep, files whose path, size and timestamp match the record are skipped without hashing. A file with no recorded timestamp is hashed once. If the hash matches, its timestamp is saved, so the next scan skips it.
-- **Batched checks:** the scan lists all files with one `find`, reads the upload history with one `sqlite3` call and hashes only the files that still need a check, in parallel across CPU cores.
-- **Parallel uploads:** up to 3 uploads run at once, and they start while the scan is still running. Change this with `./google-unlimited.sh watch --jobs N` (1–16).
+Extensions are matched case-insensitively:
 
-#### Upload behaviour (macOS & Linux)
+- **Photos (12):** `.jpg`, `.jpeg`, `.png`, `.heic`, `.heif`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.tif`, `.jfif` (uploaded as a `.jpg` copy, since Google Photos rejects the extension), `.avif`
+- **Camera RAW (11):** `.dng`, `.raw`, `.cr2`, `.cr3` (Canon), `.nef` (Nikon), `.arw` (Sony), `.orf` (Olympus), `.rw2` (Panasonic), `.pef` (Pentax), `.srw` (Samsung), `.raf` (Fujifilm)
+- **Videos (16):** `.mp4`, `.mov`, `.mkv`, `.avi`, `.m4v`, `.3gp`, `.3g2`, `.wmv`, `.webm`, `.mpg`, `.mpeg`, `.mts`, `.m2ts`, `.ts`, `.flv`, `.vob`
 
-The Unix watcher works like the Windows one:
-- **Real progress (Linux):** progress comes from how much of each file gotohp has read (`/proc/<pid>/io`). gotohp reads a file once to check it against your library, then again while sending it, so each upload shows "checking library", then the bytes sent, then "finishing". Photos Google already has are read only once and reported as "already in your library". macOS has no cheap per-process read counter, so progress there is an estimate.
-- **Live panel:** in a terminal, a panel redrawn in place shows the backlog (files, size, time left, files waiting) and one bar per running upload; during the startup scan it shows how many files were checked. When the output is not a terminal (systemd, launchd, a log file), a plain progress line is printed every 15 seconds instead.
-- **Summary:** the startup sync ends with "N uploaded (size), M already in your library, K failed, S skipped".
-- **`status` while running:** the watcher rewrites `watcher_state.json` every 2 seconds. `status` shows the current phase, scan progress, running uploads with speed, the backlog with time left and this run's totals, and warns if the file has not been updated for 30 seconds.
-- **Batches:** when many files are waiting, small files go up to 20 per gotohp process (with `--threads 1`). Files of 50 MB and up always go alone.
-- **Files still being written** do not hold up other uploads. They are checked again every 2 seconds, for up to 90 seconds, before going to the retry queue.
-- **Permanent failures:** a file that fails 3 times, or that gotohp refuses, is listed under "Failed (not retried)" in `status` and skipped until it changes.
-- **`stop`** also ends gotohp uploads started by the watcher, and any leftover `upload` runs of this installation's gotohp binary.
-- **`update`** only fast-forwards a git checkout and stops if you have local edits; it never stashes or rebases. Without git, it installs one exact commit, checks every downloaded script (`bash -n` for the shell script) before replacing anything, swaps them in together with a rollback, and asks for confirmation in a terminal.
+`.svg` and `.ico` are skipped (vector graphics and icons). Google Photos does not accept `.raw`, `.srw`, `.flv` and `.vob`: such files are listed as failed in `status` right away instead of being retried.
 
 ---
 
-## Folder Monitoring & Supported Media
+## How Uploads Work
 
-### Monitored Folders
-
-#### Default Behavior (When `watch_dirs.txt` does not exist):
-- **Windows**: The watcher automatically monitors standard photo and download directories:
-  - `Pictures` (user Pictures folder)
-  - `Downloads` (resolved via registry or `%USERPROFILE%\Downloads`)
-  - Cloud folders if they exist on the filesystem:
-    - OneDrive: `%USERPROFILE%\OneDrive\Pictures`, `%USERPROFILE%\OneDrive\Pictures\Camera Roll`
-    - iCloud: `%USERPROFILE%\Pictures\iCloud Photos\Photos`
-    - Google Drive: `%USERPROFILE%\Google Drive\Google Photos`, `%USERPROFILE%\Google Photos`
-  *(Note: Other Windows folders like Desktop, Videos, Documents, and Music can be added easily using `GoogleUnlimited.bat dirs`).*
-- **macOS & Linux**: Automatically detects and monitors existing directories among:
-  - `$HOME/Pictures`
-  - `$HOME/Downloads`
-  - `$HOME/Google Photos`
-  - `$HOME/OneDrive/Pictures`
-  - `$HOME/Pictures/iCloud Photos/Photos`
-  *(If none exist, `$HOME/Pictures` is created and watched).*
+- **Startup:** the live watcher starts first, then every watched folder is scanned. New files are queued as they are found, so uploads begin during the scan. The startup sync ends with a summary such as *"8 uploaded (24.0 MB), 1 already in your library"*; any skipped file has a log line with the reason.
+- **Progress:** in a terminal a panel redrawn in place shows the backlog (files, size, time left, files waiting) and one row per upload slot: "checking library", the bytes sent, then "finishing"; idle slots say "waiting for a file". Its height and columns stay fixed, and log lines appear above it without hiding it. When the output is not a terminal (background, systemd, launchd, a log file) a plain progress line is printed every 15 seconds instead.
+- **`status` while running:** the watcher rewrites `watcher_state.json` every 2 seconds; `status` shows the current phase, scan progress, running uploads with speed, the backlog and this run's totals.
+- **Already in your library:** gotohp checks each file's hash with Google first. Photos Google already has are not sent again (only a small check request) and are recorded as backed up.
+- **Files still being written** are checked again every 2 seconds for up to 90 seconds, without holding up other uploads, then go to the retry queue. A file counts as still being written while it is empty, while its size keeps changing in its first 10 seconds, or while another program holds it open for writing during its first minute.
+- **Failures:** an upload that fails is retried every 30 seconds, up to 3 attempts. After that, or if Google refuses the file, it is listed under "Failed (not retried)" in `status` and skipped until its size or timestamp changes.
+- **One watcher per install folder:** a second `run` or `start` for the same folder exits with *"Another instance is already running"*.
 
 ---
 
-### Custom Watch Folders (`watch_dirs.txt`)
+## Running in the Background
 
-When a `watch_dirs.txt` file exists in the repository root, the watcher switches to **custom mode** and monitors **only** the directories specified in that file (plus any directories passed via command-line arguments).
-
-1. Create or edit `watch_dirs.txt` in the repository root (or use `GoogleUnlimited.bat dirs` on Windows).
-2. Add one absolute path per line. Lines starting with `#` are ignored as comments. Environment variables are automatically expanded:
-   ```text
-   # Standard media directories
-   %USERPROFILE%\Pictures
-   %USERPROFILE%\Downloads
-
-   # External drives or SD cards
-   D:\Camera_Imports
-   E:\Sony_A7_Media
-
-   # macOS / Linux paths
-   $HOME/Google Photos
-   ${HOME}/Media
-   ~/Pictures
-   /Volumes/ExternalSSD/Photos
-   ```
-   On macOS and Linux, `$VAR`, `${VAR}`, and a leading `~` are expanded. Unknown
-   variables are left unchanged, and shell expressions are never executed.
-3. You can also specify directories ad-hoc when launching:
-   ```cmd
-   GoogleUnlimited.bat watch "D:\Photos" "E:\Videos"
-   ```
-   ```bash
-   ./google-unlimited.sh watch /Volumes/ExternalSSD/Photos /Volumes/ExternalSSD/Videos
-   ```
+- **`start`** runs the watcher without a window; `stop` ends it.
+- **`enable`** starts it whenever you log in (it requires a signed-in account):
+  - **Windows:** a shortcut `GoogleUnlimited.lnk` in your Startup folder (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup`) that runs `googleunlimited start`.
+  - **Linux:** a systemd user service `~/.config/systemd/user/google-unlimited.service`, restarted if it fails, with lingering enabled (`loginctl enable-linger`) so it also runs without a graphical login. Check it with `systemctl --user status google-unlimited.service`.
+  - **macOS:** a launchd agent `~/Library/LaunchAgents/com.googleunlimited.watcher.plist`, restarted if it exits.
+- **`disable`** removes that entry. A watcher running at that moment keeps running until `stop`.
 
 ---
 
-### Supported Media Formats (39 Formats)
+## Upgrading from the Script Version
 
-Files are checked against a verified whitelist of extensions (case-insensitive) and must be at least 10 KB in size:
+Earlier versions were a PowerShell script (`GoogleUnlimited.bat` / `WatchAndUpload.ps1`) and a bash script (`google-unlimited.sh`). `googleunlimited` uses the same files in the same folder, so nothing is uploaded again:
 
-- **Standard Photos & Images (12)**:  
-  `.jpg`, `.jpeg`, `.png`, `.heic`, `.heif`, `.webp`, `.gif`, `.bmp`, `.tiff`, `.tif`, `.jfif` (uploaded as a `.jpg` copy), `.avif`
+1. Stop the old watcher: `GoogleUnlimited.bat stop` or `./google-unlimited.sh stop`. `googleunlimited` will not start while an old watcher is still running in the same folder.
+2. Put `googleunlimited` into that folder. It uses the existing `gphotos.db`, `gotohp.config` and `watch_dirs.txt`; recorded files are recognised mostly without even being read.
+3. If the old version started on login, run `googleunlimited enable`. It replaces the old entry (same shortcut, service and agent names).
+4. The old scripts, the bundled `gotohp` binaries and the `Modules` folder can then be deleted.
 
-  `.svg` and `.ico` are skipped: they are vector graphics and icons, not photos.
-- **Camera RAW Formats (11)**:  
-  `.dng`, `.raw`, `.cr2`, `.cr3` (Canon), `.nef` (Nikon), `.arw` (Sony), `.orf` (Olympus), `.rw2` (Panasonic), `.pef` (Pentax), `.srw` (Samsung), `.raf` (Fujifilm)
-- **Videos (16)**:  
-  `.mp4`, `.mov` (Apple QuickTime/iPhone), `.mkv`, `.avi`, `.m4v`, `.3gp`, `.3g2`, `.wmv`, `.webm`, `.mpg`, `.mpeg`, `.mts`, `.m2ts`, `.ts`, `.flv`, `.vob`
-
-*Files with temporary or partial extensions (such as `.tmp`, `.crdownload`, `.part`, `.db`, `.config`) and files inside `Modules/` are strictly excluded.*
-
----
-
-### File Readiness & Lock Detection
-
-To prevent corrupt or partial uploads:
-1. When a new media file is detected, the watcher checks whether the file is still growing or being written by another application (e.g., a browser download or video rendering export).
-2. The readiness algorithm tests write-exclusivity:
-   - **Windows**: Attempts to open the file stream with exclusive sharing locks.
-   - **Unix**: Uses `lsof` or `fuser` to verify no other process holds an open write handle.
-3. If a file remains locked or is actively growing, it is queued and reassessed every few seconds until the file is complete.
-
----
-
-## Background Operation
-
-### Windows Background Operation
-
-- **Silent Launch**: Run `GoogleUnlimited.bat silent` or option `[2]`. This launches `WatchAndUpload.ps1` with `-WindowStyle Hidden` natively via PowerShell, creating no visible console window.
-- **Auto-Start on Boot**: Run `GoogleUnlimited.bat enable` or option `[5]`. This creates a Windows shortcut named `GoogleUnlimited.lnk` in your user Startup directory:
-  ```text
-  %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\GoogleUnlimited.lnk
-  ```
-  The shortcut points directly to PowerShell executing `WatchAndUpload.ps1` with `-WindowStyle Hidden` in your repository folder.
-- **Disable Auto-Start**: Run `GoogleUnlimited.bat disable` or option `[6]` to delete the shortcut.
-- **Stop Background Process**: Run `GoogleUnlimited.bat stop` or option `[7]`. This cleanly terminates any active PowerShell processes running `WatchAndUpload.ps1`.
-
----
-
-### macOS Background Operation
-
-- **Auto-Start on Login**: Run `./google-unlimited.sh enable` or option `[5]`.
-  - Verifies that valid Google credentials exist.
-  - Generates a user LaunchAgent property list at:
-    ```text
-    ~/Library/LaunchAgents/com.googleunlimited.watcher.plist
-    ```
-  - Loads the service using `launchctl load -w`. The watcher will start automatically when you log in to macOS and restart if it unexpectedly exits.
-- **Disable Auto-Start**: Run `./google-unlimited.sh disable` or option `[6]`. This unloads the service with `launchctl unload -w` and removes the `.plist` file.
-- **Stop Running Watcher**: Run `./google-unlimited.sh stop` or option `[7]`. Stops the LaunchAgent, signals the running PID recorded in `.watcher.pid`, and stops active `fswatch` processes.
-
----
-
-### Linux Background Operation
-
-- **Auto-Start on Boot**: Run `./google-unlimited.sh enable` or option `[5]`.
-  - Verifies that valid Google credentials exist.
-  - Generates a `systemd` user service unit at:
-    ```text
-    ~/.config/systemd/user/google-unlimited.service
-    ```
-  - Executes `systemctl --user daemon-reload`, enables, and starts the service.
-  - Enables lingering sessions using `loginctl enable-linger` (if available), allowing the background sync service to run even before graphical login.
-- **Check systemd Service Status**:
-  ```bash
-  systemctl --user status google-unlimited.service
-  ```
-- **Disable Auto-Start**: Run `./google-unlimited.sh disable` or option `[6]`. Stops and disables the service and removes the unit file.
-- **Stop Running Watcher**: Run `./google-unlimited.sh stop` or option `[7]`. Stops the systemd service, terminates the PID in `.watcher.pid`, and stops any background `inotifywait` instances.
-
----
-
-### Single-Instance Protection
-
-- **Windows**: `WatchAndUpload.ps1` uses a named Windows Mutex (`Local\GoogleUnlimited_Watcher_<cleanBase>`). If an existing watcher instance is already running for the current directory, subsequent invocations exit immediately with code `0`. `GoogleUnlimited.bat silent` executes a `-CheckRunning` validation to ensure duplicate processes are never spawned.
-- **macOS & Linux**: The watcher script writes its active process ID to `.watcher.pid`. The `stop` command inspects `.watcher.pid` and checks process listings (`pgrep`) to cleanly terminate active watchers and listeners without affecting other system tasks.
+What is different from the scripts:
+- Real upload progress on every OS (macOS showed an estimate before), and no batching: each worker signs in once and reuses the connection.
+- Files added during a long first sync are no longer missed, because the watcher starts before the scan.
+- `--album NAME` creates the album once; the scripts created a new album with the same name on every upload run.
+- Formats Google Photos rejects fail at once instead of after 3 attempts.
+- Updates come from GitHub releases with checksums instead of a git pull or a script download.
 
 ---
 
 ## Data Storage, Privacy, and Security
 
-### Local Database Schema (`gphotos.db`)
+Everything lives in the install folder:
 
-All synchronization history is tracked locally in SQLite using WAL (`Write-Ahead Logging`) mode:
+| File | Contents |
+| :--- | :--- |
+| `gotohp.config` | Google credentials and settings (owner-only; never share or commit it) |
+| `gphotos.db` | Upload history, retry queue, failed files, albums and activity log (owner-only) |
+| `watch_dirs.txt` | Your watched folders, if you changed them |
+| `watcher_state.json` | What the running watcher is doing (owner-only), for `status` |
+| `.watcher.lock` | Makes sure only one watcher runs per folder |
+
+If an older version stored `gotohp.config` in your user configuration folder, it is still found there.
+
+### Database layout (`gphotos.db`)
+
+SQLite in WAL mode:
 
 ```sql
--- Tracks uploaded media files
+-- Uploaded media files
 CREATE TABLE uploads (
     path         TEXT PRIMARY KEY,
     media_key    TEXT,
     uploaded_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
     file_name    TEXT,
     file_size    INTEGER,
-    content_hash TEXT,
-    -- File's last-modified time when uploaded, in .NET UTC ticks (100 ns since 0001-01-01),
-    -- written by both scripts. Scans skip files whose path, size and timestamp still match.
+    content_hash TEXT,              -- SHA-256, lowercase hex
+    -- Last-modified time when uploaded, in UTC ticks (100 ns since 0001-01-01).
+    -- Scans skip files whose path, size and timestamp still match.
     last_write_ticks INTEGER
 );
 
--- Files that failed 3 times or that gotohp refused (both scripts);
--- skipped until the file's size or timestamp changes
+-- Files that failed 3 times or that Google refused; skipped until the file changes
 CREATE TABLE failed_uploads (
     path             TEXT PRIMARY KEY,
     file_size        INTEGER,
@@ -500,14 +297,21 @@ CREATE TABLE failed_uploads (
     failed_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
--- Tracks files pending retry
+-- Files waiting for another attempt
 CREATE TABLE retry_queue (
     path         TEXT PRIMARY KEY,
     attempts     INTEGER NOT NULL DEFAULT 0,
     last_attempt TEXT
 );
 
--- Operational activity logs (auto-purged after 30 days)
+-- Album made for --album NAME
+CREATE TABLE albums (
+    name       TEXT PRIMARY KEY,
+    album_key  TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+
+-- Activity log (entries older than 30 days are removed)
 CREATE TABLE logs (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp TEXT NOT NULL DEFAULT (datetime('now','localtime')),
@@ -516,122 +320,78 @@ CREATE TABLE logs (
 );
 ```
 
-### Privacy & Network Destinations
-- **Direct Connection Only**: Uploads and authentication communicate directly from your computer to official Google APIs (`accounts.google.com` and `photoslibrary.googleapis.com`). There are no third-party telemetry, metrics, or relay servers.
-- **Local Credentials**: OAuth tokens and Android client parameters are stored strictly in `gotohp.config`.
-- **Git Protection**: The repository's `.gitignore` protects sensitive data:
-  ```gitignore
-  *.db
-  *.db-wal
-  *.db-shm
-  gphotos.db
-  watch_dirs.txt
-  gotohp.config
-  *.config
-  *.token
-  *.log
-  ```
-  Personal database records, credentials, and local watch folder lists are never committed to git.
+Deleting `gphotos.db` resets your upload history: every file is then checked again (Google still recognises photos it already has).
+
+### Privacy and network destinations
+
+- GoogleUnlimited connects only to Google, for sign-in and uploads, and to GitHub, when you run `update`. There is no telemetry and no relay server.
+- Credentials stay in `gotohp.config`. Tokens are entered with hidden input, and error text is cleaned of tokens before it is logged or shown.
+- On macOS and Linux these files are created with mode `600`; on Windows, only your user account gets access.
 
 ---
 
 ## Troubleshooting
 
-### 1. "ACTION REQUIRED: No Google Account Logged In!"
-- **Cause**: No credentials exist in `gotohp.config`, or no account is marked as active.
-- **Resolution**:
-  - **Windows**: Run `GoogleUnlimited.bat account` &rarr; Option `[2]` to open `gotohp-x64.exe`, sign in, and connect.
-  - **macOS / Linux**: Retrieve your `oauth_token` cookie via browser DevTools, then run:
-    ```bash
-    ./google-unlimited.sh creds add
-    ```
-  - Verify that an account with an asterisk (`*`) is displayed:
-    ```bash
-    ./google-unlimited.sh creds list
-    ```
+### "ACTION REQUIRED: No Google Account Logged In!"
+No account is configured or none is active. [Sign in](#sign-in-to-google-photos) with `googleunlimited creds add`, then check that `googleunlimited creds list` marks one account with `*`.
 
-### 2. "Another instance is already running" (Windows)
-- **Cause**: A background watcher instance is already running and owns the system mutex.
-- **Resolution**:
-  - Run `GoogleUnlimited.bat status` to check if the background watcher is active.
-  - To stop it, run `GoogleUnlimited.bat stop` (or select option `[7]`).
+### "Another instance is already running"
+A watcher already runs for this install folder (possibly an old script watcher). `googleunlimited status` shows it; `googleunlimited stop` ends it. For an old script watcher, use the old `stop` command.
 
-### 3. File Locked or Still Downloading
-- **Cause**: A media file was detected while a download, export, or screen recording was in progress.
-- **Resolution**: No manual intervention is needed. GoogleUnlimited automatically holds locked or growing files in the retry queue and processes them once the writing process closes the file.
+### File locked or still downloading
+Nothing to do: such files wait in the queue and are uploaded once the writing program is done. If one keeps waiting for more than 90 seconds it moves to the retry queue and is tried again every 30 seconds.
 
-### 4. macOS Gatekeeper / Permission Issues
-- **Cause**: macOS applies a quarantine flag (`com.apple.quarantine`) to downloaded binaries.
-- **Resolution**:
-  - Run `./google-unlimited.sh setup` to automatically strip quarantine flags and set execution permissions (`chmod 700`).
-  - Ensure your terminal has **Full Disk Access** permissions in macOS **System Settings &rarr; Privacy & Security** if monitoring external drives or protected folders like `Downloads`.
+### macOS: "cannot be opened" or folders not watched
+Remove the quarantine flag (`xattr -d com.apple.quarantine googleunlimited`). To watch Downloads, Desktop, Documents or external drives, give your terminal (or the program) **Full Disk Access** in **System Settings → Privacy & Security**.
 
-### 5. PowerShell Execution Policy Restrictions (Windows)
-- **Cause**: Default Windows PowerShell configuration may restrict unsigned script execution.
-- **Resolution**: `GoogleUnlimited.bat` automatically passes `-ExecutionPolicy Bypass`. If running `WatchAndUpload.ps1` directly, run:
-  ```powershell
-  powershell.exe -ExecutionPolicy Bypass -File .\WatchAndUpload.ps1
-  ```
+### Checking what happened
+`googleunlimited logs -n 100` shows recent activity, including every skipped file with its reason; `googleunlimited status` lists failed files and the retry queue. Do not delete `gphotos.db` to fix minor problems: it resets your upload history.
 
-### 6. Checking Diagnostic Logs
-- To inspect recent sync errors or warnings:
-  - **Windows**: `GoogleUnlimited.bat logs` (or menu option `[4]`).
-  - **macOS / Linux**: `./google-unlimited.sh logs` (or menu option `[3]`).
-- *Note: Do not delete `gphotos.db` to troubleshoot minor issues. Deleting `gphotos.db` resets your local upload history and will cause GoogleUnlimited to re-evaluate and re-upload all existing media.*
+### Antivirus warnings
+Some antivirus programs flag unsigned programs that talk to Google's mobile upload endpoints as a device would. If yours does, compare the file with `SHA256SUMS` from the release page, or build it yourself from source (see below), and then allow it in your antivirus.
 
-### 7. Video Streaming, Seeking, and Android TV Playback
-- **Symptom**: When streaming backed-up videos to an external player on Android TV (e.g., Kodi, Nova Video Player, VLC), seeking forward/backward fails or resuming a partially watched video starts over from the beginning.
-- **Cause**: GoogleUnlimited is a local backup/synchronization daemon that uploads original media to Google Photos. Google Photos direct/raw download endpoints do not support HTTP `Range:` headers (HTTP 206 Partial Content) for random byte-range seeking on original media files. The built-in Google Photos web/mobile player can seek and resume because Google generates lower-resolution transcoded DASH/HLS streams on their backend (which strips secondary audio tracks, Dolby/DTS audio, and embedded subtitle tracks).
-- **Workarounds**:
-  - **Option A (Rclone WebDAV with VFS Full Cache)**: Serve your Google Photos remote to your local network or Android TV using Rclone with `--vfs-cache-mode full`:
+### Video streaming, seeking and Android TV playback
+- **Symptom:** when streaming backed-up videos to an external player on Android TV (Kodi, Nova Video Player, VLC), seeking fails or a partly watched video starts from the beginning.
+- **Cause:** Google Photos' original-quality download endpoints do not support HTTP `Range:` requests (206 Partial Content). The Google Photos apps can seek because they play lower-resolution transcoded streams (without secondary audio tracks, Dolby/DTS audio or subtitles).
+- **Workarounds:**
+  - **Rclone WebDAV with a full VFS cache:**
     ```bash
     rclone serve webdav gphotos: --vfs-cache-mode full --vfs-read-chunk-size 32M --vfs-read-chunk-size-limit 2G
     ```
-    Rclone intercepts the video player's byte-range requests and downloads sparse chunks on demand, synthesizing standard HTTP 206 responses locally so seeking and resuming work seamlessly.
-  - **Option B (AList Media Proxy)**: Connect Google Photos as a storage provider in [AList](https://github.com/alist-org/alist) and enable WebDAV streaming with local proxying. AList handles chunked buffering and range requests for players like Nova or Kodi while preserving original media quality and multi-track audio.
-  - **Option C (Player-Side Network Caching)**: In Kodi, configure `advancedsettings.xml` with disk/RAM buffering (`<buffermode>1</buffermode>`), or in Nova Video Player enable **Cache to disk** under video player settings to allow local seek within buffered segments.
+    Rclone downloads the requested chunks itself and answers the player's range requests locally.
+  - **[AList](https://github.com/alist-org/alist)** with Google Photos as storage and WebDAV streaming through its local proxy.
+  - **Player-side caching:** in Kodi, set `<buffermode>1</buffermode>` in `advancedsettings.xml`; in Nova Video Player, enable **Cache to disk**.
 
-### 8. Antivirus Warnings & False Positives ("Virus Detected" / Browser Block)
-- **Symptom**: When downloading `GoogleUnlimited-main.zip` from GitHub in Chrome or Edge, the browser displays `GoogleUnlimited-main.zip Failed - Virus detected`, or Windows Defender / third-party antivirus flags a generic heuristic alert (e.g. `Trojan:Win32/Wacatac` or `Trojan.Gen`).
-- **Cause**:
-  1. **Pixel Device API Emulation**: The core upload binary (`gotohp-x64.exe` / `gotohp-cli-x64.exe`) is an open-source Go client ([`xob0t/gotohp`](https://github.com/xob0t/gotohp)) that communicates directly with Google Photos internal mobile upload endpoints, emulating Google Pixel device headers to qualify for unlimited backup storage. Because it is unsigned and spoofs mobile hardware device properties over HTTPS, generic heuristic engines flag it as a false positive.
-  2. **Script Cleanliness**: Legacy releases used a VBScript helper (`StartPhotosWatcher.vbs`) and in-memory P/Invoke kernel32 calls, which triggered script-host behavioral heuristics. These have been completely eliminated from the codebase in favor of clean, native PowerShell automation.
-- **How to Resolve**:
-  - **Option A (Recommended - Git Clone)**: Clone the repository with Git rather than downloading the browser ZIP container. Git downloads source files directly without triggering browser ZIP container false alarms:
-    ```cmd
-    git clone https://github.com/shishir0x/GoogleUnlimited.git
-    cd GoogleUnlimited
-    ```
-  - **Option B (Bypass Browser Block in Chrome / Edge)**:
-    - In Chrome or Edge, press `Ctrl + J` to open the Downloads page.
-    - Locate `GoogleUnlimited-main.zip`, click **Details** (or **...** menu), and select **Keep anyway** / **Keep dangerous file**.
-  - **Option C (Allow in Windows Security / Defender)**:
-    - Open Windows Settings &rarr; **Privacy & security** &rarr; **Windows Security** &rarr; **Virus & threat protection**.
-    - Click **Protection history**.
-    - Select the blocked download/file, click **Actions**, and choose **Allow on device** or **Restore**.
-  - **Verify Binary Integrity**: You can independently verify that all binaries match official release checksums using PowerShell:
-    ```powershell
-    Get-FileHash gotohp-cli-x64.exe -Algorithm SHA256
-    ```
-    - `gotohp-cli-x64.exe`: `C272A285A03AEEA02A909F0B74D36F84C4A29C235C8DEE47F7DE75C83F15D2B1`
-    - `gotohp-x64.exe`: `5C3F757B9E6B2FFD83934B59274136CF4E67C000265E2EAAA4F34DCA6A821088`
-    - `gotohp-cli_amd64`: `945021D5DBC36A96F53121EB4F907ACE39D9457CEA1B43107ED1986441B29030`
+---
+
+## Building from Source
+
+```bash
+go build ./cmd/googleunlimited        # needs Go (see go.mod); no C compiler
+go test ./...                          # unit tests and an end-to-end test with a fake uploader
+```
+
+The tests never contact Google: the end-to-end tests build the program with `-tags testfake`, a fake uploader that only exists in test builds. `internal/store/testdata/windows_watcher.db` was written by the former PowerShell watcher, so databases from older installs stay readable. CI (`.github/workflows/go.yml`) runs everything on Windows, Linux (also with the race detector) and macOS. Binaries built from source cannot update themselves: `update` tells you to rebuild.
+
+Pushing a tag such as `v1.0.0` runs `.github/workflows/release.yml`, which tests, builds the five archives with `SHA256SUMS` and publishes a GitHub release.
+
+The built-in gotohp code is in `third_party/gotohp` (see `VENDORED.md` there). `scripts/vendor-gotohp.sh <tag>` updates it; review the diff before committing. `scripts/vendor-gotohp.sh --check`, which CI runs, fails if the copy differs from upstream. The design is described in `docs/go-design.md`.
 
 ---
 
 ## Limitations and Disclaimer
 
-- **Unofficial Utility**: GoogleUnlimited is an independent open-source utility and is **not affiliated with, maintained, sponsored, or endorsed by Google LLC or Alphabet Inc.**
-- **Service & Policy Changes**: The project relies on Google Photos mobile endpoints and device spoofing implemented in `gotohp`. Google may modify its APIs, authentication mechanisms, device eligibility criteria, or storage policies at any time. **No guarantee of permanent, uninterrupted service or indefinite zero-quota storage can be made.**
-- **Cloud Placeholders**: Files stored only as cloud placeholders (e.g., OneDrive "Files On-Demand" or iCloud "Optimize Storage" files that have not been downloaded to local disk) cannot be read by the watcher until they are downloaded locally.
-- **Removable Media**: External drives and SD cards added to `watch_dirs.txt` are monitored while mounted. If an external drive is disconnected, monitoring will resume once reconnected and rescanned.
-- **Independent Backups**: Users are strongly advised to keep independent, permanent backups of their important photos and personal media.
+- **Unofficial utility:** GoogleUnlimited is an independent open-source project and is **not affiliated with, maintained, sponsored, or endorsed by Google LLC or Alphabet Inc.**
+- **Service and policy changes:** the project relies on Google Photos mobile endpoints and the device emulation implemented in `gotohp`. Google may change its APIs, sign-in, device eligibility or storage policies at any time. **No guarantee of permanent, uninterrupted service or indefinite free storage can be made.**
+- **Cloud placeholders:** files that exist only in the cloud (OneDrive Files On-Demand, iCloud Optimize Storage) are uploaded only once they are downloaded to the disk.
+- **Removable media:** external drives and SD cards in `watch_dirs.txt` are watched while connected and scanned again by the next sweep after they reconnect.
+- **Independent backups:** keep independent, permanent backups of your important photos and media.
 
 ---
 
 ## Credits and License
 
-- **Google Photos Engine**: Powered by [`xob0t/gotohp`](https://github.com/xob0t/gotohp) by [xob0t](https://github.com/xob0t) (licensed under the GNU General Public License v3.0).
-- **Windows SQLite Engine**: Powered by [`PSSQLite`](https://github.com/RamblingCookieMonster/PSSQLite) by RamblingCookieMonster (licensed under the Apache License 2.0).
-- **Issues & Contributions**: Report bugs, suggest enhancements, or submit pull requests on GitHub:  
+- **Google Photos engine:** [`xob0t/gotohp`](https://github.com/xob0t/gotohp) by [xob0t](https://github.com/xob0t) (MIT License). The copy built into `googleunlimited` is in `third_party/gotohp` with its license.
+- **SQLite:** [`modernc.org/sqlite`](https://gitlab.com/cznic/sqlite), a pure-Go SQLite.
+- **Issues and contributions:** report bugs, suggest improvements or submit pull requests on GitHub:  
   👉 **[GoogleUnlimited Issue Tracker](https://github.com/shishir0x/GoogleUnlimited/issues)**
