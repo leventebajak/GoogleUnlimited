@@ -123,7 +123,7 @@ Running it without a command (or double-clicking it) opens the menu.
 
 Watcher
   run [dirs...]          Run the watcher in this window (live progress panel)
-      --jobs N             parallel uploads (1-16, default 3)
+      --jobs N             parallel uploads (1-16; default: the saved setting, 3)
       --album NAME         also add uploads to this album
       --account EMAIL      use this account (and make it the active one)
       --force-resync       upload every file again, even if recorded

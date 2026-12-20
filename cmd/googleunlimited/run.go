@@ -82,6 +82,8 @@ func (c *cli) cmdRun(args []string, force bool) error {
 		return errExit(2)
 	}
 	force = force || *forceFlag
+	jobsSet := false
+	fs.Visit(func(f *flag.Flag) { jobsSet = jobsSet || f.Name == "jobs" || f.Name == "j" })
 	if *jobs < 1 || *jobs > 16 {
 		c.con.Printf(ui.Yellow, "  [WARN] Invalid --jobs value %d, using 3.", *jobs)
 		*jobs = 3
@@ -114,6 +116,7 @@ func (c *cli) cmdRun(args []string, force bool) error {
 		prefs := uploader.LoadPrefs()
 		up = uploader.NewGotohp(acc, force, prefs)
 		deleteFromHost = prefs.DeleteAfterUpload
+		*jobs = jobsFor(jobsSet, *jobs, prefs)
 		if prefs.SetDateFromFilename {
 			c.con.Println(ui.Green, "  Dates from file names: ON")
 		}
@@ -153,6 +156,14 @@ func (c *cli) cmdRun(args []string, force bool) error {
 		Force: force, Album: *album, DeleteFromHost: deleteFromHost,
 	}, db, up, c.con)
 	return eng.Run(ctx)
+}
+
+// jobsFor is --jobs when given, otherwise the saved parallel uploads.
+func jobsFor(flagSet bool, flagValue int, p uploader.Prefs) int {
+	if flagSet {
+		return flagValue
+	}
+	return p.ParallelUploads
 }
 
 func (c *cli) banner(dirs []string, jobs int, del bool, album string) {

@@ -20,13 +20,13 @@ func tempConfig(t *testing.T) string {
 
 func TestPrefsCreateConfig(t *testing.T) {
 	cfg := tempConfig(t)
-	if err := SavePrefs(Prefs{SetDateFromFilename: true}); err != nil {
+	if err := SavePrefs(Prefs{SetDateFromFilename: true, ParallelUploads: 3}); err != nil {
 		t.Fatal(err)
 	}
 	if err := LoadAccounts(cfg); err != nil {
 		t.Fatal(err)
 	}
-	if got := LoadPrefs(); got != (Prefs{SetDateFromFilename: true}) {
+	if got := LoadPrefs(); got != (Prefs{SetDateFromFilename: true, ParallelUploads: 3}) {
 		t.Fatalf("LoadPrefs() = %+v", got)
 	}
 	if runtime.GOOS != "windows" {
@@ -46,7 +46,7 @@ func TestPrefsKeepCredentials(t *testing.T) {
 	if err := (&core.ConfigManager{}).AddCredentials(fake); err != nil {
 		t.Fatal(err)
 	}
-	if err := SavePrefs(Prefs{DeleteAfterUpload: true}); err != nil {
+	if err := SavePrefs(Prefs{DeleteAfterUpload: true, ParallelUploads: 3}); err != nil {
 		t.Fatal(err)
 	}
 	if err := LoadAccounts(cfg); err != nil {
@@ -68,5 +68,29 @@ func TestNewGotohpUsesDatePref(t *testing.T) {
 	}
 	if g.opts.DeleteFromHost {
 		t.Fatal("gotohp must never delete; the watcher does")
+	}
+}
+
+func TestPrefsParallelUploads(t *testing.T) {
+	cfg := tempConfig(t)
+	if got := LoadPrefs().ParallelUploads; got != 3 {
+		t.Fatalf("default parallel uploads = %d, want 3", got)
+	}
+	if err := SavePrefs(Prefs{ParallelUploads: 6}); err != nil {
+		t.Fatal(err)
+	}
+	if err := LoadAccounts(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := LoadPrefs().ParallelUploads; got != 6 {
+		t.Fatalf("saved parallel uploads = %d, want 6", got)
+	}
+	for _, bad := range []int{0, -1, 17} {
+		if err := SavePrefs(Prefs{ParallelUploads: bad}); err == nil {
+			t.Errorf("SavePrefs accepted %d parallel uploads", bad)
+		}
+	}
+	if got := LoadPrefs().ParallelUploads; got != 6 {
+		t.Fatalf("rejected value changed the setting to %d", got)
 	}
 }

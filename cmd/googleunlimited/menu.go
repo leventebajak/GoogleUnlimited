@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"googleunlimited/internal/app"
@@ -162,8 +163,10 @@ func moreMenuLines(p uploader.Prefs) []string {
 		"      use dates like IMG_20240131_... instead of the file's modified time",
 		"  [2] Delete after upload: " + onOff(p.DeleteAfterUpload),
 		"      remove local files once Google has them",
-		"  [3] Re-scan and upload everything again",
-		"  [4] Check for updates",
+		fmt.Sprintf("  [3] Parallel uploads: %d", p.ParallelUploads),
+		fmt.Sprintf("      how many files upload at once (%d-%d)", uploader.MinParallel, uploader.MaxParallel),
+		"  [4] Re-scan and upload everything again",
+		"  [5] Check for updates",
 		"  [0] Back",
 	}
 }
@@ -185,6 +188,16 @@ func (c *cli) togglePref(p uploader.Prefs, which int, ask func(string) bool) (up
 	return p, uploader.SavePrefs(p)
 }
 
+// setParallel saves the number of parallel uploads typed by the user.
+func (c *cli) setParallel(p uploader.Prefs, input string) (uploader.Prefs, error) {
+	n, err := strconv.Atoi(strings.TrimSpace(input))
+	if err != nil || n < uploader.MinParallel || n > uploader.MaxParallel {
+		return p, fmt.Errorf("enter a number from %d to %d", uploader.MinParallel, uploader.MaxParallel)
+	}
+	p.ParallelUploads = n
+	return p, uploader.SavePrefs(p)
+}
+
 func (c *cli) moreMenu() error {
 	if err := uploader.LoadAccounts(c.paths.Config); err != nil {
 		return err
@@ -197,9 +210,13 @@ func (c *cli) moreMenu() error {
 		switch choice := prompt("Select an option: "); choice {
 		case "0", "q", "Q", "":
 			return nil
-		case "1", "2":
+		case "1", "2", "3":
 			var np uploader.Prefs
-			np, err = c.togglePref(p, int(choice[0]-'0'), confirm)
+			if choice == "3" {
+				np, err = c.setParallel(p, prompt(fmt.Sprintf("Parallel uploads (%d-%d): ", uploader.MinParallel, uploader.MaxParallel)))
+			} else {
+				np, err = c.togglePref(p, int(choice[0]-'0'), confirm)
+			}
 			secure.OwnerOnly(c.paths.Config)
 			if err != nil {
 				break
@@ -214,11 +231,11 @@ func (c *cli) moreMenu() error {
 			if err = c.cmdStop(); err == nil {
 				err = c.cmdStart(nil)
 			}
-		case "3":
+		case "4":
 			if confirm("Upload every file in the watched folders again, even ones already backed up?") {
 				err = c.cmdRun(nil, true)
 			}
-		case "4":
+		case "5":
 			err = c.cmdUpdate(nil)
 		default:
 			continue
