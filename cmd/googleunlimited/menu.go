@@ -165,8 +165,10 @@ func (c *cli) menu() error {
 			clearScreen()
 			err = c.cmdRun(nil, false)
 		case "3":
+			clearScreen()
 			err = c.cmdStatus()
 		case "4":
+			clearScreen()
 			err = c.cmdLogs(nil)
 		case "5":
 			if err = c.cmdDirs(nil); err == nil {

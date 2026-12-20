@@ -6,6 +6,23 @@ import (
 	"testing"
 )
 
+func TestDrawMenuColours(t *testing.T) {
+	var buf strings.Builder
+	c := &Console{out: &buf, tty: true}
+	items := []MenuItem{
+		{Key: '1', Label: "[1] First", Desc: "the first thing"},
+		{Key: '2', Label: "[2] Second"},
+	}
+	c.drawMenu([]string{"Menu"}, items, 0, 0)
+	out := buf.String()
+	if !strings.Contains(out, string(Reverse)+"> [1] First"+string(Reset)) {
+		t.Errorf("selected row not highlighted:\n%q", out)
+	}
+	if !strings.Contains(out, string(Gray)+descIndent+"the first thing"+string(Reset)) {
+		t.Errorf("description not greyed:\n%q", out)
+	}
+}
+
 func TestMenuLines(t *testing.T) {
 	header := []string{"  Title", ""}
 	items := []MenuItem{

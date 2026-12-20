@@ -17,6 +17,9 @@ type MenuItem struct {
 	Desc  string
 }
 
+// descIndent prefixes an item's description line; drawMenu greys lines with it.
+const descIndent = "      "
+
 // menuLines renders the menu as plain text: the header, then each item. The
 // selected item is marked with "> ", the rest with "  ".
 func menuLines(header []string, items []MenuItem, selected int) []string {
@@ -28,7 +31,7 @@ func menuLines(header []string, items []MenuItem, selected int) []string {
 		}
 		out = append(out, marker+it.Label)
 		if it.Desc != "" {
-			out = append(out, "      "+it.Desc)
+			out = append(out, descIndent+it.Desc)
 		}
 	}
 	return out
@@ -95,8 +98,11 @@ func (c *Console) drawMenu(header []string, items []MenuItem, sel, prev int) int
 		b.WriteString("\x1b[1A")
 	}
 	for i, l := range lines {
-		if c.tty && strings.HasPrefix(l, "> ") {
+		switch {
+		case c.tty && strings.HasPrefix(l, "> "):
 			l = string(Reverse) + l + string(Reset)
+		case c.tty && strings.HasPrefix(l, descIndent):
+			l = string(Gray) + l + string(Reset)
 		}
 		b.WriteString("\x1b[2K")
 		b.WriteString(l)
