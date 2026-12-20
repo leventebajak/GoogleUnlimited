@@ -77,11 +77,11 @@ func realMain(args []string) error {
 	}
 	cmd, cargs := strings.ToLower(rest[0]), rest[1:]
 	switch cmd {
-	case "run", "watch":
+	case "run":
 		return c.cmdRun(cargs, false)
 	case "resync":
 		return c.cmdRun(cargs, true)
-	case "start", "silent":
+	case "start":
 		return c.cmdStart(cargs)
 	case "stop":
 		return c.cmdStop()
@@ -89,9 +89,9 @@ func realMain(args []string) error {
 		return c.cmdStatus()
 	case "logs":
 		return c.cmdLogs(cargs)
-	case "dirs", "folders":
+	case "dirs":
 		return c.cmdDirs(cargs)
-	case "creds", "account", "accounts":
+	case "creds":
 		return c.cmdCreds(cargs)
 	case "enable":
 		return c.cmdEnable()
@@ -99,9 +99,7 @@ func realMain(args []string) error {
 		return c.cmdDisable()
 	case "update":
 		return c.cmdUpdate(cargs)
-	case "menu":
-		return c.menu()
-	case "version", "--version", "-v":
+	case "version", "--version":
 		fmt.Printf("googleunlimited %s (%s)\n", version, buildInfo())
 		return nil
 	case "help", "-h", "--help":
@@ -123,7 +121,7 @@ Running it without a command (or double-clicking it) opens the menu.
 
 Watcher
   run [dirs...]          Run the watcher in this window (live progress panel)
-      --jobs N             parallel uploads (1-16; default: the saved setting, 3)
+      --upload-threads N   parallel uploads (1-16; default: the saved setting, 3)
       --album NAME         also add uploads to this album
       --account EMAIL      use this account (and make it the active one)
       --force-resync       upload every file again, even if recorded

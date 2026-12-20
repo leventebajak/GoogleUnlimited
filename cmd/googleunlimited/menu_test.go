@@ -132,9 +132,9 @@ func TestSetParallel(t *testing.T) {
 func TestParallelUploadsForRun(t *testing.T) {
 	p := uploader.Prefs{ParallelUploads: 7}
 	if got := jobsFor(false, 3, p); got != 7 {
-		t.Errorf("no --jobs: %d, want the saved 7", got)
+		t.Errorf("no --upload-threads: %d, want the saved 7", got)
 	}
 	if got := jobsFor(true, 2, p); got != 2 {
-		t.Errorf("--jobs 2: %d, want 2", got)
+		t.Errorf("--upload-threads 2: %d, want 2", got)
 	}
 }

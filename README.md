@@ -160,7 +160,7 @@ Options of `run` and `start`:
 
 | Option | Meaning |
 | :--- | :--- |
-| `--jobs N`, `-j N` | Parallel uploads, 1–16 (default: the saved **Parallel uploads** setting, 3 unless changed). |
+| `--upload-threads N` | Parallel uploads, 1–16 (default: the saved **Parallel uploads** setting, 3 unless changed). |
 | `--album NAME`, `-a NAME` | Also add every upload to this album. It is created once and reused on later runs. |
 | `--account EMAIL` | Upload to this account (and make it the active one). |
 | `--delete`, `-d` | Delete each file from this computer after its upload is verified (see below). |
