@@ -133,12 +133,12 @@ func (c *cli) dirsMenu() error {
 		if len(dirs) == 0 {
 			header = append(header, c.col(ui.Red, "  (No folders configured! Choose an option below to add folders.)"))
 		}
-		for i, d := range dirs {
+		for _, d := range dirs {
 			note := ""
 			if fi, err := os.Stat(d); err != nil || !fi.IsDir() {
 				note = " (folder not found)"
 			}
-			header = append(header, fmt.Sprintf("  [%d] %s%s", i+1, d, note))
+			header = append(header, "  - "+d+note)
 		}
 		header = append(header, "", c.col(ui.Cyan, "Quick-Toggle Standard Folders:"))
 
@@ -164,8 +164,10 @@ func (c *cli) dirsMenu() error {
 			})
 		}
 		items = append(items,
+			ui.MenuItem{Label: ""}, // spacer: the actions are their own group
+			ui.MenuItem{Label: c.col(ui.Cyan, "Actions:")},
 			ui.MenuItem{Key: 'T', Label: "[T] Type or paste a folder path"},
-			ui.MenuItem{Key: 'R', Label: "[R] Remove a folder by number"},
+			ui.MenuItem{Key: 'R', Label: "[R] Remove a folder"},
 			ui.MenuItem{Key: 'X', Label: "[X] Reset to the default photo folders"},
 			ui.MenuItem{Key: '0', Label: "[0] Done / Back"},
 		)
@@ -182,8 +184,8 @@ func (c *cli) dirsMenu() error {
 				pause(1)
 			}
 		case "R":
-			if n := prompt(fmt.Sprintf("Number of the folder to remove [1-%d]: ", len(dirs))); n != "" {
-				c.removeDir(n)
+			if p := strings.Trim(prompt("Full path of the folder to remove: "), `"' `); p != "" {
+				c.removeDir(p)
 				pause(1)
 			}
 		case "X":

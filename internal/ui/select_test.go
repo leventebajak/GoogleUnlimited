@@ -6,6 +6,24 @@ import (
 	"testing"
 )
 
+func TestSelectSkipsNonSelectable(t *testing.T) {
+	items := []MenuItem{
+		{Key: '1', Label: "one"},
+		{Label: ""},         // spacer
+		{Label: "Actions:"}, // heading
+		{Key: '2', Label: "two"},
+	}
+	con := NewPlainConsole(io.Discard)
+	// Down from the first selectable skips the spacer and heading to "two".
+	if k, ok := con.Select(nil, items, script(down, enter)); k != '2' || !ok {
+		t.Errorf("down+enter = (%q,%v), want ('2',true)", k, ok)
+	}
+	// Up from the first wraps past the non-selectable rows to the last.
+	if k, ok := con.Select(nil, items, script(up, enter)); k != '2' || !ok {
+		t.Errorf("up+enter = (%q,%v), want ('2',true)", k, ok)
+	}
+}
+
 func TestDrawMenuColours(t *testing.T) {
 	var buf strings.Builder
 	c := &Console{out: &buf, tty: true}
