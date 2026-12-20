@@ -72,20 +72,26 @@ func (c *cli) cmdCreds(args []string) error {
 	return nil
 }
 
-func (c *cli) listAccounts() {
+// accountLines lists the accounts (coloured on a terminal) for the menu header.
+func (c *cli) accountLines() []string {
 	emails, sel := uploader.Accounts()
 	if len(emails) == 0 {
-		c.con.Println(ui.Yellow, "No Google accounts yet. Add one with: googleunlimited creds add")
-		return
+		return []string{c.col(ui.Yellow, "No Google accounts yet. Add one with: googleunlimited creds add")}
 	}
-	c.con.Println(ui.Cyan, "Google accounts (* = active):")
+	lines := []string{c.col(ui.Cyan, "Google accounts (* = active):")}
 	for _, e := range emails {
-		mark := "  "
-		col := ui.Gray
+		mark, col := "  ", ui.Gray
 		if strings.EqualFold(e, sel) {
 			mark, col = "* ", ui.Green
 		}
-		c.con.Println(col, "  "+mark+e)
+		lines = append(lines, c.col(col, "  "+mark+e))
+	}
+	return lines
+}
+
+func (c *cli) listAccounts() {
+	for _, l := range c.accountLines() {
+		c.con.Println("", l)
 	}
 }
 
@@ -134,19 +140,21 @@ func readSecretLine(r io.Reader) (string, error) {
 
 func (c *cli) credsMenu() error {
 	for {
-		clearScreen()
-		c.con.Println(ui.Cyan, rule)
-		c.con.Println(ui.Green, "  *  Google Accounts")
-		c.con.Println(ui.Gray, "  Config: "+c.paths.Config)
-		c.con.Println(ui.Cyan, rule)
-		c.listAccounts()
-		c.con.Println("", "")
-		c.con.Println("", "  [A] Add an account (sign in with an oauth_token)")
-		c.con.Println("", "  [S] Switch the active account")
-		c.con.Println("", "  [R] Remove an account")
-		c.con.Println(ui.Green, "  [0] Done / Back")
-		c.con.Println(ui.Cyan, rule)
-		switch strings.ToUpper(prompt("Select an option: ")) {
+		header := []string{
+			c.col(ui.Cyan, rule),
+			c.col(ui.Green, "  *  Google Accounts"),
+			c.col(ui.Gray, "  Config: "+c.paths.Config),
+			c.col(ui.Cyan, rule),
+		}
+		header = append(header, c.accountLines()...)
+		header = append(header, "")
+		items := []ui.MenuItem{
+			{Key: 'A', Label: "[A] Add an account (sign in with an oauth_token)"},
+			{Key: 'S', Label: "[S] Switch the active account"},
+			{Key: 'R', Label: "[R] Remove an account"},
+			{Key: '0', Label: "[0] Done / Back"},
+		}
+		switch strings.ToUpper(c.pickCustom(header, items, "back")) {
 		case "0":
 			return nil
 		case "A":

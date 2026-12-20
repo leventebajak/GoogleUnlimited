@@ -67,8 +67,7 @@ func (c *cli) noAccountBox() {
 
 func (c *cli) cmdRun(args []string, force bool) error {
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
-	jobs := fs.Int("jobs", 3, "parallel uploads")
-	fs.IntVar(jobs, "j", 3, "parallel uploads")
+	jobs := fs.Int("upload-threads", 3, "parallel uploads")
 	album := fs.String("album", "", "album name")
 	fs.StringVar(album, "a", "", "album name")
 	account := fs.String("account", "", "account")
@@ -83,9 +82,9 @@ func (c *cli) cmdRun(args []string, force bool) error {
 	}
 	force = force || *forceFlag
 	jobsSet := false
-	fs.Visit(func(f *flag.Flag) { jobsSet = jobsSet || f.Name == "jobs" || f.Name == "j" })
+	fs.Visit(func(f *flag.Flag) { jobsSet = jobsSet || f.Name == "upload-threads" })
 	if *jobs < 1 || *jobs > 16 {
-		c.con.Printf(ui.Yellow, "  [WARN] Invalid --jobs value %d, using 3.", *jobs)
+		c.con.Printf(ui.Yellow, "  [WARN] Invalid --upload-threads value %d, using 3.", *jobs)
 		*jobs = 3
 	}
 
@@ -158,7 +157,7 @@ func (c *cli) cmdRun(args []string, force bool) error {
 	return eng.Run(ctx)
 }
 
-// jobsFor is --jobs when given, otherwise the saved parallel uploads.
+// jobsFor is --upload-threads when given, otherwise the saved parallel uploads.
 func jobsFor(flagSet bool, flagValue int, p uploader.Prefs) int {
 	if flagSet {
 		return flagValue

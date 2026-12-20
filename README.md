@@ -126,10 +126,12 @@ Running `googleunlimited` without a command, or double-clicking it, opens a menu
   [5] Watched folders
   [6] Google accounts
   [7] Turn auto-start on
-  [8] More: re-scan, preferences, updates
+  [8] More: re-scan, preferences
   [0] Exit
 ==========================================================
 ```
+
+Move the highlight with the **arrow keys** (or `k`/`j`), choose with **Enter**, and leave with **Esc** (exit on the main menu, back in **More**). The **number keys** still jump straight to a choice. The same keys work in **More**. When the program is not run from an interactive terminal it prints the numbered list and reads a typed number instead.
 
 **More** holds the saved preferences and the rare actions:
 
@@ -139,7 +141,6 @@ Running `googleunlimited` without a command, or double-clicking it, opens a menu
 | Delete after upload | Remove local files once Google has them (`delete_from_host`; asks before turning on). |
 | Parallel uploads | How many files upload at once, 1–16 (`upload_threads`, default 3). |
 | Re-scan and upload everything again | Same as `resync`; asks first. |
-| Check for updates | Same as `update`. |
 
 The preferences are stored under `preferences` in `gotohp.config`. A running watcher picks up a change when it next starts; the menu offers to restart it.
 
@@ -161,7 +162,7 @@ Options of `run` and `start`:
 
 | Option | Meaning |
 | :--- | :--- |
-| `--jobs N`, `-j N` | Parallel uploads, 1–16 (default: the saved **Parallel uploads** setting, 3 unless changed). |
+| `--upload-threads N` | Parallel uploads, 1–16 (default: the saved **Parallel uploads** setting, 3 unless changed). |
 | `--album NAME`, `-a NAME` | Also add every upload to this album. It is created once and reused on later runs. |
 | `--account EMAIL` | Upload to this account (and make it the active one). |
 | `--delete`, `-d` | Delete each file from this computer after its upload is verified (see below). |
